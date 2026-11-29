@@ -4,8 +4,9 @@ import threading
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -42,6 +43,8 @@ class ServerTest(WikiCase):
                 thread.join()
 
     def chat(self, base, path, *, origin=None, **data):
+        if isinstance(path, Path):
+            path = path.relative_to(self.html).as_posix()
         req = Request(base+"/chat/"+quote(path), data=json.dumps(data).encode(),
                       headers={"Content-Type":"application/json", "Origin":origin or base})
         try:
@@ -66,11 +69,11 @@ class ServerTest(WikiCase):
         with self.chat_server(reply) as (base, requests):
             for path in ("index.html", "../"+page.name, "нет/"+page.name):
                 self.assertEqual(self.chat(base, path, action="open", target=self.address(page))[0], 404)
-            self.assertEqual(self.chat(base, page.name, origin="http://example.invalid", action="open")[0], 403)
-            status, chat = self.chat(base, page.name, action="open", target=self.address(page))
+            self.assertEqual(self.chat(base, page, origin="http://example.invalid", action="open")[0], 403)
+            status, chat = self.chat(base, page, action="open", target=self.address(page))
             self.assertEqual(status, 200)
             def post(action, **args):
-                status, data = self.chat(base, page.name, action=action, dialog=chat["dialog"], **args)
+                status, data = self.chat(base, page, action=action, dialog=chat["dialog"], **args)
                 self.assertEqual(status, 200, data)
                 return data
             before = page.read_bytes()
@@ -103,19 +106,19 @@ class ServerTest(WikiCase):
             return dict(action="replace", text="Правка", diagram=None)
         with self.chat_server(reply) as (base, requests), ThreadPoolExecutor(1) as pool:
             def open_chat():
-                return self.chat(base, page.name, action="open", target=self.address(page))[1]["dialog"]
+                return self.chat(base, page, action="open", target=self.address(page))[1]["dialog"]
             dialog = open_chat()
-            pending = pool.submit(self.chat, base, page.name, action="ask", dialog=dialog, command="Жди")
+            pending = pool.submit(self.chat, base, page, action="ask", dialog=dialog, command="Жди")
             self.assertTrue(started.wait(5))
-            self.chat(base, page.name, action="close", dialog=dialog)
+            self.chat(base, page, action="close", dialog=dialog)
             self.assertTrue(stopped.wait(2))
             self.assertEqual(pending.result()[0], 409)
             first, second = open_chat(), open_chat()
-            ids = [self.chat(base,page.name,action="ask",dialog=d,command="Измени")[1]["request"] for d in (first,second)]
-            self.assertEqual(self.chat(base,page.name,action="confirm",dialog=second,request=ids[1])[0], 200)
-            status, fresh = self.chat(base,page.name,action="confirm",dialog=first,request=ids[0])
+            ids = [self.chat(base,page,action="ask",dialog=d,command="Измени")[1]["request"] for d in (first,second)]
+            self.assertEqual(self.chat(base,page,action="confirm",dialog=second,request=ids[1])[0], 200)
+            status, fresh = self.chat(base,page,action="confirm",dialog=first,request=ids[0])
             self.assertEqual((status, fresh["quote"]), (409, "Правка"))
-            self.chat(base,page.name,action="ask",dialog=first,command="Повтори")
+            self.chat(base,page,action="ask",dialog=first,command="Повтори")
             self.assertEqual(requests[-1][1]["selection"], "Правка")
             self.assertEqual(requests[-1][1]["html"], page.read_bytes().decode())
 
@@ -147,14 +150,14 @@ class ServerTest(WikiCase):
         self.cli("index")
         diagram = dict(kind="seq", nodes=["Один","Два"], edges=[dict(start=0,end=1,label="Шаг")])
         with self.chat_server(lambda *_: dict(action="append_diagram",text="Схема",diagram=diagram)) as (base,_):
-            with urlopen(base+"/"+page.name) as response:
+            with urlopen(base+"/"+quote(page.relative_to(self.html).as_posix())) as response:
                 self.assertIn(b"wisp-selection",response.read())
             target = self.address(page)
             page.write_text(page.read_text().replace("</section>", "<p>Чужой текст</p></section>"))
-            status, opened = self.chat(base,page.name,action="open",target=target)
+            status, opened = self.chat(base,page,action="open",target=target)
             self.assertEqual((status,opened["current"]["quote"]), (200,"Тема"))
             def post(action, **args):
-                return self.chat(base,page.name,action=action,dialog=opened["dialog"],**args)
+                return self.chat(base,page,action=action,dialog=opened["dialog"],**args)
             status, pending = post("ask",command="Нарисуй диаграмму")
             self.assertEqual(status,200)
             self.assertEqual(post("confirm",request=pending["request"])[0],200)
@@ -167,13 +170,14 @@ class ServerTest(WikiCase):
     def test_move_preserves_links_metadata_and_index(self):
         target = self.create("Шина")
         ref = self.create("Обзор")
-        sibling = "hardware/Шины #1"
-        for folder in ("hardware/cpu", sibling):
+        tab = "База знаний"
+        sibling = tab + "/hardware/Шины #1"
+        for folder in (tab + "/hardware/cpu", sibling):
             (self.html / folder).mkdir(parents=True)
         for path, name, href in ((target, "Обзор", ref.name), (ref, "Шина", target.name)):
             link = f'<a class="wl" href="{href}?theme=dark#пример">{name}</a>'
             if path == ref:
-                link += f'<a href="/{href}">Шина</a>'
+                link += f'<a href="/{quote(tab)}/{href}">Шина</a>'
             source = path.read_text().replace("</h1>", "</h1>" + link)
             path.write_text(source.replace("</body>", '<script>const node = {href: "' + name + '"};</script></body>'))
         self.cli("links")
@@ -182,7 +186,7 @@ class ServerTest(WikiCase):
         stamp = target.stat().st_mtime_ns
         old = target
         with self.server() as base:
-            for folder in ("hardware/cpu", sibling, ""):
+            for folder in (tab + "/hardware/cpu", sibling, tab):
                 with self.subTest(folder=folder):
                     new = self.html / folder / target.name
                     key = new.relative_to(self.html).as_posix()
@@ -206,6 +210,23 @@ class ServerTest(WikiCase):
                     self.cli("check", "--html-only")
                     old = new
 
+    def test_migration_keeps_local_images_and_their_addresses(self):
+        self.legacy_tree()
+        page = self.html / "hardware/one.html"
+        image = self.html / "hardware/Рисунок.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n")
+        page.write_text(page.read_text().replace("</h1>", '</h1><img src="Рисунок.png">'))
+        self.cli("migrate-tree")
+        new = self.html / "База знаний/hardware/one.html"
+        href = wiki.relative_href(image, new.parent)
+        self.assertIn(f'<img src="{href}">', new.read_text())
+        with self.server() as base:
+            url = urljoin(base + "/" + quote(new.relative_to(self.html).as_posix()), href)
+            with urlopen(url, timeout=5) as response:
+                self.assertEqual(response.headers.get_content_type(), "image/png")
+                self.assertEqual(response.read(), image.read_bytes())
+        self.cli("check", "--html-only")
+
     def test_move_errors_and_current_folder_preserve_files(self):
         page = self.create("Шина")
         folder = self.html / "hardware"
@@ -215,9 +236,9 @@ class ServerTest(WikiCase):
         occupied.write_text("Занято")
         before = [p.read_bytes() for p in (page, self.index, occupied)]
         with self.server() as base:
-            for dest, expected in (("", 200), ("hardware", 409), ("missing", 404), ("../", 400), (False, 400)):
+            for dest, expected in (("База знаний", 200), ("", 400), ("hardware", 409), ("missing", 404), ("../", 400), (False, 400)):
                 with self.subTest(dest=dest):
-                    self.assertEqual(self.request(base, "PATCH", page.name, folder=dest)[0], expected)
+                    self.assertEqual(self.request(base, "PATCH", page, folder=dest)[0], expected)
         self.assertEqual([p.read_bytes() for p in (page, self.index, occupied)], before)
 
     def test_serves_index_and_notes_with_query_strings(self):
@@ -247,18 +268,18 @@ class ServerTest(WikiCase):
         page = self.create("Тема")
         self.create("Другая", "--alias", "Занято")
         self.cli("index")
-        before = {p.name: p.read_bytes() for p in self.html.glob("*.html")}
+        before = {p: p.read_bytes() for p in self.html.rglob("*.html")}
         with self.server() as base:
             for title in (None, 17, "  ", "Два\nимени", "a" * 256):
                 with self.subTest(title=title):
-                    self.assertEqual(self.request(base, "PATCH", page.name, title)[0], 400)
-            self.assertEqual(self.request(base, "PATCH", page.name, "занято")[0], 409)
+                    self.assertEqual(self.request(base, "PATCH", page, title)[0], 400)
+            self.assertEqual(self.request(base, "PATCH", page, "занято")[0], 409)
             for method in ("PATCH", "DELETE"):
                 with self.subTest(method=method):
-                    self.assertEqual(self.request(base, method, page.name, origin=False)[0], 403)
+                    self.assertEqual(self.request(base, method, page, origin=False)[0], 403)
                     self.assertEqual(self.request(base, method, "index.html")[0], 404)
                     self.assertEqual(self.request(base, method, "missing.html")[0], 404)
-        self.assertEqual({p.name: p.read_bytes() for p in self.html.glob("*.html")}, before)
+        self.assertEqual({p: p.read_bytes() for p in self.html.rglob("*.html")}, before)
 
     def test_rename_using_same_filename_updates_parent_and_search(self):
         page = self.create("Еж")
@@ -270,10 +291,10 @@ class ServerTest(WikiCase):
         self.cli("index")
         before = [p.read_bytes() for p in (page, child, self.index)]
         with self.server() as base:
-            self.assertEqual(self.request(base, "PATCH", page.name, " Еж ")[0], 200)
+            self.assertEqual(self.request(base, "PATCH", page, " Еж ")[0], 200)
             self.assertEqual([p.read_bytes() for p in (page, child, self.index)], before)
-            status, payload = self.request(base, "PATCH", page.name, " Ёж ")
-        self.assertEqual((status, json.loads(payload)), (200, {"file": page.name}))
+            status, payload = self.request(base, "PATCH", page, " Ёж ")
+        self.assertEqual((status, json.loads(payload)), (200, {"file": page.relative_to(self.html).as_posix()}))
         source = page.read_text()
         self.assertIn("<title>Ёж</title>", source)
         self.assertIn("<h1>Ёж</h1>", source)
@@ -282,7 +303,7 @@ class ServerTest(WikiCase):
         self.assertNotIn("md", meta)
         self.assertEqual(wiki.get_json(child.read_text(), "wiki-meta")["parent"], "Ёж")
         entries = wiki.get_json(self.index.read_text(), "wiki-index")
-        self.assertEqual({e["file"]: e["title"] for e in entries}, {page.name: "Ёж", child.name: "Потомок"})
+        self.assertEqual({e["file"]: e["title"] for e in entries}, {"База знаний/ezh.html": "Ёж", "База знаний/potomok.html": "Потомок"})
         self.cli("check")
 
     def test_nested_links_survive_rename_and_delete(self):
@@ -311,7 +332,7 @@ class ServerTest(WikiCase):
             status, payload = self.request(base, "PATCH", old, "Контроллер")
             self.assertEqual((status, json.loads(payload)), (200, {"file": folder + "/kontroller.html"}))
             new = quote(folder + "/kontroller.html")
-            self.assertIn(f'href="{new}#пример"', root.read_text())
+            self.assertIn(f'href="../{new}#пример"', root.read_text())
             self.assertIn(f'href="../{new}#пример"', neighbor.read_text())
             self.cli("check")
             self.assertEqual(self.request(base, "DELETE", new)[0], 204)
@@ -327,10 +348,10 @@ class ServerTest(WikiCase):
                 with self.subTest(index=invalid):
                     self.index.write_text(wiki.set_json(self.index.read_text(), "wiki-index", invalid))
                     index_before = self.index.read_bytes()
-                    self.assertEqual(self.request(base, "DELETE", page.name)[0], 409)
+                    self.assertEqual(self.request(base, "DELETE", page)[0], 409)
                     self.assertEqual(page.read_bytes(), original)
                     self.assertEqual(self.index.read_bytes(), index_before)
             self.cli("index")
-            self.assertEqual(self.request(base, "DELETE", page.name)[0], 204)
+            self.assertEqual(self.request(base, "DELETE", page)[0], 204)
         self.assertFalse(page.exists())
         self.assertEqual(wiki.get_json(self.index.read_text(), "wiki-index"), [])

@@ -32,7 +32,7 @@ jobs:
         run: |
           mkdir -p html
           cp _templates/Индекс.html html/index.html
-          python3 scripts/wiki_html.py create "Проверка" --section "Входящие" --summary "Проверка новой базы" --heading "Пример"
+          python3 scripts/wiki_html.py create "Проверка" --folder "База знаний/Примеры" --section "Входящие" --summary "Проверка новой базы" --heading "Пример"
           python3 scripts/wiki_html.py index --html-only
           python3 scripts/wiki_html.py check --html-only
 

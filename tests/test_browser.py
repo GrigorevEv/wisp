@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 from scripts import wiki_html as wiki
 from tests.wiki_case import WikiCase
@@ -25,7 +25,7 @@ class BrowserTest(WikiCase):
             release.wait(5)
             return dict(action="replace",text="Ответ",diagram=None)
         async def use_chat(base):
-            async with self.browser(base+"/"+note.name) as (_, evaluate):
+            async with self.browser(base+"/"+quote(note.relative_to(self.html).as_posix())) as (_, evaluate):
                 await evaluate("""const p=document.querySelector('p.sub'), r=document.createRange();
                     r.selectNodeContents(p); getSelection().addRange(r);
                     p.dispatchEvent(new KeyboardEvent('keyup',{key:'Shift',bubbles:true}));
@@ -250,7 +250,7 @@ if (divider) {
         self.cli("index")
 
         async def drag_over_note():
-            async with self.browser(self.index.as_uri() + "#p=" + note.name) as (command, evaluate):
+            async with self.browser(self.index.as_uri() + "#p=" + quote(quote(note.relative_to(self.html).as_posix()))) as (command, evaluate):
                 width = 'document.getElementById("side").offsetWidth'
                 start = await evaluate(width)
                 self.assertEqual(await evaluate(f"document.elementFromPoint({start + 180}, 150).tagName"), "IFRAME")
@@ -278,12 +278,12 @@ if (divider) {
     @unittest.skipUnless(os.name == "posix", "для канала ввода Chrome нужна POSIX-оболочка")
     def test_move_from_search_menu_keeps_open_heading(self):
         note = self.create("Шина")
-        folder = "hardware/Шины #1"
+        folder = "База знаний/hardware/Шины #1"
         destination = self.html / folder / note.name
         destination.parent.mkdir(parents=True)
         self.cli("index")
         anchor = quote("пример")
-        query = "#q=" + quote("Шина") + "&p=" + quote(note.name + "#" + anchor)
+        query = "#q=" + quote("Шина") + "&p=" + quote(quote(note.relative_to(self.html).as_posix()) + "#" + anchor)
 
         async def use_menu(base):
             async with self.browser(base + "/" + query) as (command, evaluate):
@@ -292,7 +292,7 @@ if (divider) {
                         new MouseEvent('contextmenu', {bubbles:true})); document.querySelector('#menu-move').click()""")
                     return await evaluate("Array.from(document.querySelectorAll('#move-folders button'), b => b.textContent)")
 
-                self.assertEqual(await folders(), ["Корень базы", "hardware", folder])
+                self.assertEqual(await folders(), ["База знаний", "База знаний/hardware", folder])
                 self.assertTrue(await evaluate("document.querySelector('#move-folders button').disabled"))
                 await command("Input.dispatchKeyEvent", type="keyDown", key="Escape", windowsVirtualKeyCode=27)
                 await command("Input.dispatchKeyEvent", type="keyUp", key="Escape", windowsVirtualKeyCode=27)
@@ -321,7 +321,7 @@ if (divider) {
                 self.assertEqual(await evaluate("document.querySelector('#view').contentWindow.location.href"), base + "/" + expected)
                 await folders()
                 await evaluate("document.querySelector('#move-folders button').click()")
-                await self.wait_for_file(evaluate, note.name)
+                await self.wait_for_file(evaluate, note.relative_to(self.html).as_posix())
                 self.assertFalse(destination.exists())
         with self.server() as base:
             asyncio.run(asyncio.wait_for(use_menu(base), timeout=30))
@@ -330,8 +330,8 @@ if (divider) {
     @unittest.skipUnless(os.name == "posix", "для канала ввода Chrome нужна POSIX-оболочка")
     def test_drag_note_to_closed_empty_and_nested_folders(self):
         note = self.create("Шина")
-        (self.html / "hardware").mkdir()
-        (self.html / "parts/cpu").mkdir(parents=True)
+        (note.parent / "hardware").mkdir()
+        (note.parent / "parts/cpu").mkdir(parents=True)
         self.cli("index")
 
         async def drag(base):
@@ -355,24 +355,94 @@ if (divider) {
 
                 self.assertFalse(await drop("#stats"))
                 self.assertTrue(note.exists())
-                self.assertTrue(await drop('details[data-folder="hardware"]:not([open]) > summary', "#recent a[data-file]"))
-                await self.wait_for_file(evaluate, "hardware/" + note.name)
+                self.assertTrue(await drop('details[data-folder="База знаний/hardware"]:not([open]) > summary', "#recent a[data-file]"))
+                await self.wait_for_file(evaluate, "База знаний/hardware/" + note.name)
                 self.assertFalse(note.exists())
-                await evaluate("""document.querySelector('[data-folder="hardware"] > summary').click();
-                    document.querySelector('[data-folder="parts"] > summary').click()""")
-                self.assertTrue(await drop('[data-folder="parts/cpu"] > summary'))
-                await self.wait_for_file(evaluate, "parts/cpu/" + note.name)
-                self.assertFalse((self.html / "hardware" / note.name).exists())
+                await evaluate("""document.querySelector('[data-folder="База знаний/hardware"] > summary').click();
+                    document.querySelector('[data-folder="База знаний/parts"] > summary').click()""")
+                self.assertTrue(await drop('[data-folder="База знаний/parts/cpu"] > summary'))
+                await self.wait_for_file(evaluate, "База знаний/parts/cpu/" + note.name)
+                self.assertFalse((note.parent / "hardware" / note.name).exists())
                 await evaluate("document.querySelector('#list a[data-file]').click()")
                 self.assertEqual(await evaluate("document.title"), "Шина — База знаний")
+                self.assertTrue(await drop('button[data-tab="База знаний"]'))
+                await self.wait_for_file(evaluate, note.relative_to(self.html).as_posix())
         with self.server() as base:
             asyncio.run(asyncio.wait_for(drag(base), timeout=30))
         self.cli("check", "--html-only")
 
+    @unittest.skipUnless(os.name == "posix", "для канала ввода Chrome нужна POSIX-оболочка")
+    def test_rename_and_delete_nested_note_from_search(self):
+        folder = "Проекты/Архив"
+        page = self.create("План", "--folder", folder, "--tag", "задача")
+        self.cli("index")
+        async def change(base):
+            address = quote(page.relative_to(self.html).as_posix()) + "#" + quote("пример")
+            async with self.browser(base + "/#q=" + quote("задача") + "&p=" + quote(address)) as (_, ev):
+                menu = """document.querySelector('#list a[data-file]').dispatchEvent(
+                    new MouseEvent('contextmenu', {bubbles:true}));"""
+                await ev(menu + "window.prompt = () => 'Итог'; document.querySelector('#menu-rename').click()")
+                renamed = folder + "/itog.html"
+                await self.wait_for_file(ev, renamed)
+                self.assertFalse(page.exists())
+                self.assertEqual(await ev("new URLSearchParams(location.hash.slice(1)).get('p')"),
+                                 quote(renamed) + "#" + quote("пример"))
+                await ev(menu + "window.confirm = () => true; document.querySelector('#menu-delete').click()")
+                for _ in range(100):
+                    if await ev("document.body.dataset.ready && !document.querySelector('#list a[data-file]')"):
+                        break
+                    await asyncio.sleep(.05)
+                self.assertFalse((self.html / renamed).exists())
+                self.assertEqual(await ev("document.querySelector('#stats').textContent"), "Найдено: 0")
+        with self.server() as base:
+            asyncio.run(asyncio.wait_for(change(base), timeout=30))
+        self.cli("check", "--html-only")
+
+    @unittest.skipUnless(os.name == "posix", "для канала ввода Chrome нужна POSIX-оболочка")
+    def test_search_opens_the_selected_section_and_restores_a_heading(self):
+        tab = "Работа & архив"
+        other = "Проекты"
+        key = tab + "/Архив/plan.html"
+        self.create("План", "--folder", tab + "/Архив", "--heading", "Итоги", section="Железо")
+        (self.html / other / "Архив").mkdir(parents=True)
+        self.cli("index")
+
+        async def verify(home):
+            async with self.browser(home) as (cmd, ev):
+                async def search(query):
+                    await ev("q.value = " + json.dumps(query) + "; q.dispatchEvent(new Event('input'))")
+                    await ev("new Promise(resolve => setTimeout(resolve, 120))")
+                for name in (other, tab):
+                    await search("Архив")
+                    folder = name + "/Архив"
+                    selector = json.dumps('button[data-folder="' + folder + '"]')
+                    await ev("document.querySelector(" + selector + ").click()")
+                    self.assertEqual(await ev("document.querySelector('#tabs .on').textContent"), name)
+                    self.assertEqual(await ev("document.querySelector('details[open]').dataset.folder"), folder)
+                await search("Железо")
+                self.assertEqual(await ev("document.querySelector('#list a').dataset.file"), key)
+                await search("Итоги")
+                await ev("document.querySelector('.ix-hd a').click()")
+                saved = await ev("location.href")
+                params = parse_qs(urlsplit(saved).fragment)
+                self.assertEqual(params["t"], [tab])
+                self.assertEqual(params["p"], [quote(key) + "#" + quote("итоги")])
+                await cmd("Page.reload")
+                for _ in range(100):
+                    if await ev("document.readyState === 'complete' && document.title === 'План — База знаний'"):
+                        break
+                    await asyncio.sleep(.02)
+                self.assertEqual(await ev("document.querySelector('#tabs .on').textContent"), tab)
+                self.assertEqual(await ev("document.title"), "План — База знаний")
+                self.assertEqual(await ev("location.href"), saved)
+        with self.server() as base:
+            for home in (self.index.as_uri(), base + "/"):
+                asyncio.run(asyncio.wait_for(verify(home), timeout=30))
+
     def test_known_and_stale_bookmarks(self):
         self.create("Тема")
         self.cli("index")
-        for bookmark, visible in (("tema.html%23пример", True), ("removed.html", False)):
+        for bookmark, visible in (("База%20знаний/tema.html%23пример", True), ("removed.html", False)):
             with self.subTest(bookmark=bookmark):
                 dom = self.index_dom("#p=" + bookmark)
                 frame = re.search(r'<iframe\b[^>]*\bid="view"[^>]*>', dom)
@@ -387,10 +457,38 @@ if (divider) {
         self.create("Встреча", "--tag", "Ёж", "--tag", "лес", section="Встречи")
         self.cli("index")
         result = self.sidebar("?q=" + quote("ЕЖ лес"))
-        self.assertEqual(re.findall(r'data-file="([^"]+)"', result), ["ezh-v-lesu.html", "atlas.html", "karty.html", "vstrecha.html"])
+        self.assertEqual(re.findall(r'data-file="([^"]+)"', result), ["База знаний/ezh-v-lesu.html", "База знаний/atlas.html",
+                                                                    "База знаний/karty.html", "Встречи/vstrecha.html"])
         self.assertIn("Найдено: 4", result)
         self.assertIn("<mark>Ёж</mark>", result)
-        self.assertIn('href="karty.html#%s"' % quote("ёж-в-лесу"), result)
+        self.assertIn('href="%s#%s"' % (quote("База знаний/karty.html"), quote("ёж-в-лесу")), result)
+
+    def test_tabs_follow_directories_including_empty_tabs(self):
+        self.assertNotIn("data-tab=", self.sidebar(""))
+        self.legacy_tree()
+        old = '<button data-tab="all">Старая кнопка</button>'
+        self.index.write_text(self.index.read_text().replace("</nav>", old + "</nav>", 1).replace(
+            '<li id="wiki-tree-help">', '<li>Вкладки над списком: прежняя подсказка. '))
+        self.cli("migrate-tree")
+        self.assertNotIn("Старая кнопка", self.sidebar(""))
+        self.assertIn("Каталоги в html/ задают вкладки", self.index.read_text())
+        note = self.create("План", "--folder", "Проекты/Архив", section="Работа")
+        empty = self.html / "Идеи"
+        empty.mkdir()
+        self.cli("index")
+        with self.server() as base:
+            for home in (None, base + "/"):
+                dom = self.index_dom("#t=" + quote("Идеи"), base=home)
+                self.assertIn('data-tab="Идеи"', dom)
+                self.assertIn("Во вкладке пока нет заметок.", dom)
+        key = note.relative_to(self.html).as_posix()
+        projects = self.sidebar("#t=" + quote("Проекты"))
+        self.assertIn('data-folder="Проекты/Архив"', projects)
+        self.assertEqual(projects.count(f'data-file="{key}"'), 1)
+        self.assertNotIn(key, self.sidebar("#t=" + quote("Работа")))
+        empty.rmdir()
+        self.cli("index")
+        self.assertNotIn('data-tab="Идеи"', self.sidebar("#t=" + quote("Идеи")))
 
     def test_global_search_and_meeting_order(self):
         self.create("2026-01-10 План", section="Встречи")
@@ -399,12 +497,12 @@ if (divider) {
         self.cli("index")
         result = self.sidebar("#q=" + quote("план"))
         self.assertIn("Найдено: 2", result)
-        self.assertEqual(re.findall(r'data-file="([^"]+)"', result), ["2026-01-10-plan.html", "2026-02-03-plan.html"])
-        meetings = self.sidebar("#t=lectures")
-        self.assertEqual(re.findall(r'data-file="([^"]+)"', meetings), ["2026-02-03-plan.html", "2026-01-10-plan.html"])
+        self.assertEqual(re.findall(r'data-file="([^"]+)"', result), ["Встречи/2026-01-10-plan.html", "Встречи/2026-02-03-plan.html"])
+        meetings = self.sidebar("#t=" + quote("Встречи"))
+        self.assertEqual(re.findall(r'data-file="([^"]+)"', meetings), ["Встречи/2026-02-03-plan.html", "Встречи/2026-01-10-plan.html"])
 
     def test_folders_before_notes_and_global_folder_search(self):
-        (self.html / "hardware" / "cpu").mkdir(parents=True)
+        (self.html / "База знаний/hardware/cpu").mkdir(parents=True)
         self.create("Атлас")
         self.cli("index")
         listing = self.sidebar("")
@@ -416,8 +514,8 @@ document.getElementById("q").dispatchEvent(new KeyboardEvent("keydown", {key: "E
 </script>"""
         self.index.write_text(self.index.read_text().replace("</body>", observe + "</body>"))
         listing = self.sidebar("#t=work&q=cpu")
-        self.assertIn('data-folder="hardware/cpu" open', listing)
-        self.assertIn('data-folder="hardware" open', listing)
+        self.assertIn('data-folder="База знаний/hardware/cpu" open', listing)
+        self.assertIn('data-folder="База знаний/hardware" open', listing)
         self.assertIn(">Атлас</a>", listing)
 
     def test_open_nested_result_and_follow_link_on_server(self):
@@ -449,11 +547,11 @@ window.addEventListener("load", function () {
 </script>"""
         self.index.write_text(self.index.read_text().replace("</body>", observe + "</body>"))
         with self.server() as base:
-            for start in ("#p=obzor.html", bookmark):
+            for start in ("#p=" + quote(quote("База знаний/obzor.html"), safe=""), bookmark):
                 dom = self.index_dom(start, base=base + "/")
                 self.assertIn('data-opened="Шина"', dom)
                 self.assertIn('data-menu-file="hardware/Шины/shina.html"', dom)
-                self.assertIn(f'data-bookmark="{bookmark}"', dom)
+                self.assertIn(f'data-bookmark="#t=hardware&amp;{bookmark[1:]}"', dom)
 
     def test_render_validates_flow_and_sequence_and_writes_a_png(self):
         page = self.create("Схемы")

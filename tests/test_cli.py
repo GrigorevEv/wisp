@@ -12,11 +12,25 @@ class CommandTest(WikiCase):
         self.assertEqual(wiki.get_json(self.index.read_text(), "wiki-index"), [])
         self.assertIn("проверено страниц: 0, заметок: 0, ошибок: 0", self.cli("check", "--html-only"))
 
+    def test_directory_format_and_legacy_index(self):
+        source = self.index.read_text()
+        self.assertIn(wiki.TREE_FORMAT, source)
+        for folder in ("Проекты/Архив", "Работа/Архив", "Идеи"):
+            (self.html / folder).mkdir(parents=True)
+        self.cli("index")
+        self.cli("check")
+        self.assertEqual(wiki.get_json(self.index.read_text(), "wiki-folders"),
+                         ["Идеи", "Проекты", "Проекты/Архив", "Работа", "Работа/Архив"])
+        self.index.write_text(source.replace(wiki.TREE_FORMAT, ""))
+        legacy = self.index.read_bytes()
+        for command in ("index", "sync", "check"):
+            self.assertIn("migrate-tree", self.cli(command, ok=False))
+            self.assertEqual(self.index.read_bytes(), legacy)
+
     def test_nested_index_and_empty_folder(self):
         (self.html / "hardware" / "cpu").mkdir(parents=True)
         (self.html / "_draft").mkdir()
-        page = self.create("Шина")
-        page.rename(self.html / "hardware" / page.name)
+        self.create("Шина", "--folder", "hardware")
         self.cli("sync")
         self.cli("index")
         self.assertEqual(wiki.get_json(self.index.read_text(), "wiki-folders"), ["hardware", "hardware/cpu"])
@@ -44,13 +58,13 @@ class CommandTest(WikiCase):
         self.cli("create", title, "--section", "Входящие", "--summary", summary,
                  "--heading", "Содержание", "--heading", "Этап <А>", "--heading", "Этап <А>",
                  "--alias", "Щит", "--tag", "термин", "--tag", "пример")
-        page = self.html / "ezh-shchit.html"
+        page = self.html / "База знаний/ezh-shchit.html"
         source = page.read_text()
         self.assertIn("<h1>Ёж &amp; щит</h1>", source)
         self.assertIn("<h2>Этап &lt;А&gt;</h2>", source)
         self.cli("index", "--html-only")
         entry, = wiki.get_json(self.index.read_text(), "wiki-index")
-        self.assertEqual((entry["title"], entry["file"], entry["summary"]), (title, page.name, summary))
+        self.assertEqual((entry["title"], entry["file"], entry["summary"]), (title, "База знаний/ezh-shchit.html", summary))
         self.assertEqual((entry["aliases"], entry["tags"], entry["term"]), (["Щит"], ["термин", "пример"], True))
         self.assertEqual([h["id"] for h in entry["heads"]], ["содержание", "содержание-2", "этап-а", "этап-а-2"])
         for heading in entry["heads"][1:]:
@@ -72,13 +86,13 @@ class CommandTest(WikiCase):
                 output = self.cli("create", name, "--section", "Входящие", "--summary", summary,
                                   "--heading", heading, ok=False)
                 self.assertIn(message, output)
-                self.assertEqual({p.name: p.read_bytes() for p in self.html.glob("*.html")}, before)
+                self.assertEqual({p.name: p.read_bytes() for p in self.html.rglob("*.html")}, before)
 
     def test_file_reports_existing_pages_and_missing_names_in_one_call(self):
         page = self.create("Ёж")
         output = self.cli("file", "архив/Ёж.md", "Ещё нет", "Ёж", ok=False)
         self.assertEqual(output.splitlines().count(page.as_uri()), 2)
-        self.assertIn("нет страницы: Ещё нет (html/eshche-net.html)", output)
+        self.assertIn("нет страницы: Ещё нет (html/База знаний/eshche-net.html)", output)
         self.assertEqual(self.cli("file", "Ёж").strip(), page.as_uri())
 
     def test_index_extracts_visible_text_and_uses_the_headings_own_anchor(self):
@@ -113,7 +127,8 @@ class CommandTest(WikiCase):
 
     def test_sync_refreshes_shared_blocks_once_and_preserves_note_mtime(self):
         page = self.create("Справка")
-        source = page.read_text().replace(wiki.SEARCH_FORM, "").replace(' target="_top">База знаний', ">База знаний")
+        form = wiki.SEARCH_FORM.replace("index.html", "../index.html")
+        source = page.read_text().replace(form, "").replace(' target="_top">База знаний', ">База знаний")
         page.write_text(source)
         os.utime(page, (946728000, 946728000))
         stamp = page.stat().st_mtime_ns
@@ -128,7 +143,7 @@ class CommandTest(WikiCase):
         revised = page.read_text()
         self.assertIn(css, revised)
         self.assertIn(engine, revised)
-        self.assertEqual(revised.count(wiki.SEARCH_FORM), 1)
+        self.assertEqual(revised.count(form), 1)
         self.assertIn("<h2>Пример</h2>", revised)
         self.assertEqual(wiki.get_json(revised, "wiki-meta"), meta)
         self.assertEqual(page.stat().st_mtime_ns, stamp)
