@@ -14,6 +14,152 @@ from tests.wiki_case import WikiCase
 
 @unittest.skipUnless(wiki.chrome_bin(), "для проверки интерфейса нужен Chrome или Chromium")
 class BrowserTest(WikiCase):
+    def test_chat_retries_visible_conflict_with_fresh_selection(self):
+        import threading
+        from tests.test_server import ServerTest
+        note = self.create("Тема")
+        self.cli("index")
+        started, release = threading.Event(), threading.Event()
+        def delayed(path, data):
+            started.set()
+            release.wait(5)
+            return dict(action="replace",text="Ответ",diagram=None)
+        async def use_chat(base):
+            async with self.browser(base+"/"+note.name) as (_, evaluate):
+                await evaluate("""const p=document.querySelector('p.sub'), r=document.createRange();
+                    r.selectNodeContents(p); getSelection().addRange(r);
+                    p.dispatchEvent(new KeyboardEvent('keyup',{key:'Shift',bubbles:true}));
+                    const field=document.querySelector('#wisp-chat input'); field.value='Измени';
+                    field.form.requestSubmit();""")
+                self.assertTrue(await asyncio.to_thread(started.wait,3))
+                note.write_text(note.read_text().replace('class="sub">Тема<','class="sub">Свежая тема<'))
+                release.set()
+                async def wait(condition):
+                    for _ in range(150):
+                        if await evaluate(condition):
+                            return
+                        await asyncio.sleep(.02)
+                    self.fail(condition)
+                await wait("!document.querySelector('#wisp-retry').hidden")
+                self.assertIn("Свежая тема",await evaluate("document.querySelector('#wisp-chat output').textContent"))
+                await evaluate("""const originalFetch=window.fetch; let dropped=false;
+                    window.fetch=async (url, options) => {
+                      const response=await originalFetch(url,options);
+                      if (!dropped && JSON.parse(options.body).action==='confirm' && response.ok) {
+                        dropped=true; throw new TypeError('Потеря ответа после сохранения');
+                      }
+                      return response;
+                    };""")
+                await evaluate("document.querySelector('#wisp-retry').click()")
+                await wait("document.querySelector('#wisp-chat output').textContent.includes('Нет связи')")
+                await evaluate("document.querySelector('#wisp-retry').click()")
+                await wait("document.querySelector('p.sub').textContent==='Ответ'")
+        with ServerTest.chat_server(self,delayed) as (base,requests):
+            asyncio.run(asyncio.wait_for(use_chat(base),timeout=15))
+        self.assertEqual([data["selection"] for path,data in requests if "/generate/" in path],
+                         ["Тема","Свежая тема"])
+
+    def test_selection_chat_with_mouse_keyboard_and_cancel(self):
+        from tests.test_server import ServerTest
+        import threading
+        note = self.html / "папка" / self.create("Проба", "--folder", "папка").name
+        note.write_text(note.read_text().replace('class="sub">Проба', 'class="sub">слово, слово после')
+                        .replace("</head>", "<style>p.sub{margin-top:950px}.wrap{min-height:3000px}</style></head>"))
+        self.cli("index")
+        started, stopped = threading.Event(), threading.Event()
+        def reply(path, data):
+            if "/cancel/" in path:
+                stopped.set()
+                return {}
+            if data["command"] == "Жди":
+                started.set()
+                stopped.wait(5)
+            return dict(action="replace", text=data["command"], diagram=None)
+        async def scenario(address, frame, requests):
+            async with self.browser(address) as (command, evaluate):
+                doc = "document.querySelector('#view').contentDocument" if frame else "document"
+                async def js(expr):
+                    return await evaluate("((d)=>{" + expr + "})("+doc+")")
+                async def wait(expr):
+                    for _ in range(150):
+                        if await js("return "+expr):
+                            return
+                        await asyncio.sleep(.02)
+                    state = await js("""return [d.activeElement.tagName, d.getSelection().toString(),
+                        d.querySelector('#wisp-chat')?.textContent, d.querySelector('p.sub')?.innerHTML,
+                        d.defaultView.CSS.highlights.size]""")
+                    self.fail(f"{expr}: {state}")
+                await wait("d && d.querySelector('script[src*=wisp-selection]') && d.readyState==='complete'")
+                async def select_word(second=True):
+                    # Реальные координаты мыши внутри iframe. Для прямого адреса — Shift+стрелки.
+                    xy = await js("""const p=d.querySelector('p.sub'), node=p.lastChild;
+                        const r=d.createRange(), pos=%d; r.setStart(node,pos); r.setEnd(node,pos+1);
+                        p.scrollIntoView({block:'center'}); const box=r.getBoundingClientRect();
+                        const f=d.defaultView.frameElement?.getBoundingClientRect();
+                        if (!f) { const s=d.getSelection(); s.removeAllRanges(); s.addRange(r); }
+                        return [box.x+box.width/2+(f?.x||0),box.y+box.height/2+(f?.y||0)]""" % (7 if second else 0))
+                    if frame:
+                        for event in ("mousePressed","mouseReleased"):
+                            await command("Input.dispatchMouseEvent",type=event,x=xy[0],y=xy[1],button="left",clickCount=2)
+                    else:
+                        for _ in range(4):
+                            await command("Input.dispatchKeyEvent",type="rawKeyDown",key="ArrowRight",code="ArrowRight",
+                                          windowsVirtualKeyCode=39,modifiers=8,commands=["MoveRightAndModifySelection"])
+                            await command("Input.dispatchKeyEvent",type="keyUp",key="ArrowRight",code="ArrowRight",
+                                          windowsVirtualKeyCode=39,modifiers=8)
+                            self.assertFalse(await js("return !!d.querySelector('#wisp-chat')"))
+                        await command("Input.dispatchKeyEvent",type="keyUp",key="Shift",windowsVirtualKeyCode=16)
+                    await wait("d.activeElement.matches('#wisp-chat input')")
+                async def send(text):
+                    await command("Input.insertText",text=text)
+                    await command("Input.dispatchKeyEvent",type="keyDown",key="Enter",windowsVirtualKeyCode=13,text="\r")
+                    await command("Input.dispatchKeyEvent",type="keyUp",key="Enter",windowsVirtualKeyCode=13)
+                await select_word()
+                self.assertTrue(await js("return d.defaultView.CSS.highlights.has('wisp-target')"))
+                top = await js("return d.querySelector('p.sub').getBoundingClientRect().top")
+                self.assertGreater(await js("return d.defaultView.scrollY"),0)
+                count = len(requests)
+                for word in ("Развёрнуто", "Кратко"):
+                    await send(word)
+                    await wait(f"d.querySelector('p.sub').textContent==='слово, {word} после'")
+                    self.assertAlmostEqual(await js("return d.querySelector('p.sub').getBoundingClientRect().top"),top,delta=2)
+                self.assertEqual(len(requests)-count, 2)
+                self.assertEqual(requests[count][1]["selection"], "слово")
+                self.assertEqual(requests[-1][1]["selection"], "Развёрнуто")
+                if frame:
+                    await evaluate("document.querySelector('#q').value='Кратко';document.querySelector('#q').dispatchEvent(new Event('input'))")
+                    self.assertTrue(await evaluate("!!document.querySelector('#list a[data-file]')"))
+                for word in ("Развёрнуто","слово"):
+                    await js("d.querySelector('#wisp-undo').click()")
+                    await wait(f"d.querySelector('p.sub').textContent==='слово, {word} после'")
+                await js("d.querySelector('#wisp-chat input').focus()")
+                started.clear()
+                stopped.clear()
+                await send("Жди")
+                await asyncio.to_thread(started.wait, 3)
+                self.assertTrue(started.is_set())
+                if frame:
+                    await select_word(False)
+                    await wait("!d.querySelector('#wisp-chat output').textContent")
+                else:
+                    await command("Input.dispatchKeyEvent",type="keyDown",key="Escape",windowsVirtualKeyCode=27)
+                    await wait("!d.querySelector('#wisp-chat')")
+                self.assertTrue(await asyncio.to_thread(stopped.wait,3))
+                self.assertNotIn('class="sub">Жди', note.read_text())
+        with ServerTest.chat_server(self,reply) as (base,requests):
+            path=quote("папка/"+note.name)
+            for frame in (True,False):
+                address=base+("/#p="+path if frame else "/"+path)
+                asyncio.run(asyncio.wait_for(scenario(address,frame,requests),timeout=40))
+        async def offline():
+            async with self.browser(note.as_uri()) as (_,evaluate):
+                self.assertEqual(await evaluate("""(() => { const r=document.createRange();
+                    r.selectNodeContents(document.querySelector('p.sub'));
+                    const s=getSelection(); s.removeAllRanges(); s.addRange(r);
+                    return [s.toString(),!!document.querySelector('#wisp-chat,script[src*=wisp-selection]')]; })()"""),
+                    ["слово, слово после",False])
+        asyncio.run(asyncio.wait_for(offline(),timeout=15))
+
     def index_dom(self, query, *, profile=None, base=None):
         with tempfile.TemporaryDirectory() as fresh_profile:
             result = subprocess.run([wiki.chrome_bin(), "--headless=new", "--disable-gpu",
@@ -66,7 +212,7 @@ if (divider) {
             "sh", "-c", 'exec "$@" 3<&0 4>&1 </dev/null >/dev/null', "chrome",
             wiki.chrome_bin(), "--headless=new", "--disable-gpu", "--remote-debugging-pipe",
             "--user-data-dir=" + str(self.root / "chrome"), "--window-size=1200,800",
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, limit=16*1024*1024)
         session = None
 
         async def command(method, **params):

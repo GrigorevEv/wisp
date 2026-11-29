@@ -5,8 +5,31 @@ services:
     user: "${WISP_UID:-1000}:${WISP_GID:-1000}"
     working_dir: /app
     command: ["python", "scripts/wiki_html.py", "serve", "--bind", "0.0.0.0"]
+    environment:
+      WISP_CODEX_URL: http://codex:8080
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
-      - ./scripts/wiki_html.py:/app/scripts/wiki_html.py:ro
+      - ./scripts:/app/scripts:ro
+      - ./_templates/Индекс.html:/app/_templates/Индекс.html:ro
       - ./html:/app/html
+  codex:
+    build:
+      context: ./scripts
+      dockerfile: Codex.Dockerfile
+    restart: unless-stopped
+    user: "${WISP_UID:-1000}:${WISP_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:mode=1777
+    environment:
+      HOME: /tmp
+      CODEX_HOME: /login
+      CODEX_SQLITE_HOME: /tmp
+    volumes:
+      - type: bind
+        source: ${CODEX_HOME:-${HOME}/.codex}
+        target: /login
+      - ./skills/wiki:/skill:ro

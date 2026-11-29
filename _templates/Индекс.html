@@ -512,7 +512,7 @@ function plural(n, a, b, c) { var m = n % 10, h = n % 100; return m === 1 && h !
 function item(p, inner) { return '<a class="ix-t" draggable="true" href="' + url(p) + '" target="view" data-file="' + esc(p.file) + '">' + (inner || esc(p.title)) + "</a>"; }
 
 /* ---------- Подготовка данных для поиска ---------- */
-PAGES.forEach(function (p) {
+function prepareSearch(p) {
   p._t = words(p.title);
   p._a = p.aliases.map(words);
   p._h = p.heads.map(function (h) { return words(h.t); });
@@ -520,7 +520,8 @@ PAGES.forEach(function (p) {
   p._location = words([parentFolder(p.file), p.section, p.sub].join(" "));
   p._s = words(p.summary);
   var seen = {}; p._x = words(p.text).filter(function (w) { return seen[w] ? false : (seen[w] = 1); });
-});
+}
+PAGES.forEach(prepareSearch);
 
 /* ---------- Поиск ---------- */
 var W8 = { t: 100, a: 60, h: 30, g: 20, s: 10, x: 4 };
@@ -883,6 +884,15 @@ window.addEventListener("message", function (ev) {
   var localFile = location.protocol === "file:" && ev.origin === "null";
   if (ev.source !== view.contentWindow || (!localFile && ev.origin !== location.origin)) return;
   var m = ev.data || {};
+  if (m.wiki === "entry" && !localFile && m.entry) {
+    var entry = m.entry;
+    var page = PAGES.find(function (p) { return p.file === entry.file; });
+    if (!page || new URL(url(page), location.href).pathname !== view.contentWindow.location.pathname) return;
+    Object.assign(page, entry);
+    prepareSearch(page);
+    search();
+    return;
+  }
   if (m.wiki === "page" && typeof m.href === "string") {
     var href;
     try { href = new URL(m.href); } catch (e) { return; }

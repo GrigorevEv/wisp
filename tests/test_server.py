@@ -1,13 +1,169 @@
 import json
+import re
+import threading
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.parse import quote
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from scripts import wiki_html as wiki
+from scripts import selection
+from scripts import selection_chat
 from tests.wiki_case import WikiCase
 
 
 class ServerTest(WikiCase):
+    @contextmanager
+    def chat_server(self, reply):
+        requests = []
+        class Adapter(BaseHTTPRequestHandler):
+            def do_POST(self):
+                size = int(self.headers["Content-Length"])
+                data = json.loads(self.rfile.read(size))
+                requests.append((self.path, data))
+                result = reply(self.path, data)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(result).encode())
+            def log_message(self, *args):
+                pass
+        with ThreadingHTTPServer(("127.0.0.1", 0), Adapter) as service:
+            thread = threading.Thread(target=service.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch.dict("os.environ", WISP_CODEX_URL="http://127.0.0.1:%d" % service.server_port):
+                    with self.server() as base:
+                        yield base, requests
+            finally:
+                service.shutdown()
+                thread.join()
+
+    def chat(self, base, path, *, origin=None, **data):
+        req = Request(base+"/chat/"+quote(path), data=json.dumps(data).encode(),
+                      headers={"Content-Type":"application/json", "Origin":origin or base})
+        try:
+            with urlopen(req, timeout=10) as resp:
+                return resp.status, json.load(resp)
+        except HTTPError as exc:
+            with exc:
+                return exc.code, json.loads(exc.read()) if exc.headers.get_content_type()=="application/json" else {}
+
+    def address(self, page):
+        source = page.read_bytes().decode()
+        run = next(r for r in selection.Document(source).runs.values() if any(
+            e.tag == "p" and 'class="sub"' in e.opening for e in r.stack))
+        word = source[run.start:run.end]
+        return dict(start=[run.start,0], end=[run.start,len(word)], quote=word, revision=selection.digest(source))
+
+    def test_chat_http_context_undo_and_repeated_confirmation(self):
+        page = self.create("Тема")
+        self.cli("index")
+        def reply(path, data):
+            return dict(action="answer" if data["command"] == "?" else "replace", text=data["command"], diagram=None)
+        with self.chat_server(reply) as (base, requests):
+            for path in ("index.html", "../"+page.name, "нет/"+page.name):
+                self.assertEqual(self.chat(base, path, action="open", target=self.address(page))[0], 404)
+            self.assertEqual(self.chat(base, page.name, origin="http://example.invalid", action="open")[0], 403)
+            status, chat = self.chat(base, page.name, action="open", target=self.address(page))
+            self.assertEqual(status, 200)
+            def post(action, **args):
+                status, data = self.chat(base, page.name, action=action, dialog=chat["dialog"], **args)
+                self.assertEqual(status, 200, data)
+                return data
+            before = page.read_bytes()
+            self.assertEqual(post("ask", command="?")["text"], "?")
+            self.assertEqual(page.read_bytes(), before)
+            for word in ("Длиннее", "Короче"):
+                expected = page.read_bytes().decode()
+                rid = post("ask", command=word)["request"]
+                self.assertEqual(requests[-1][1]["html"], expected)
+                self.assertTrue(requests[-1][1]["history"])
+                applied = post("confirm", request=rid)
+                self.assertEqual(applied["quote"], word)
+                self.assertEqual(post("confirm", request=rid), applied)
+            post("ask", command="?")
+            self.assertEqual(post("undo")["quote"], "Длиннее")
+            self.assertEqual(post("undo")["quote"], "Тема")
+            self.assertIn('class="sub">Тема</p>', page.read_text())
+
+    def test_close_during_generation_and_conflict_on_confirm(self):
+        page = self.create("Тема")
+        self.cli("index")
+        started, stopped = threading.Event(), threading.Event()
+        def reply(path, data):
+            if "/cancel/" in path:
+                stopped.set()
+                return {}
+            if data["command"] == "Жди":
+                started.set()
+                stopped.wait(5)
+            return dict(action="replace", text="Правка", diagram=None)
+        with self.chat_server(reply) as (base, requests), ThreadPoolExecutor(1) as pool:
+            def open_chat():
+                return self.chat(base, page.name, action="open", target=self.address(page))[1]["dialog"]
+            dialog = open_chat()
+            pending = pool.submit(self.chat, base, page.name, action="ask", dialog=dialog, command="Жди")
+            self.assertTrue(started.wait(5))
+            self.chat(base, page.name, action="close", dialog=dialog)
+            self.assertTrue(stopped.wait(2))
+            self.assertEqual(pending.result()[0], 409)
+            first, second = open_chat(), open_chat()
+            ids = [self.chat(base,page.name,action="ask",dialog=d,command="Измени")[1]["request"] for d in (first,second)]
+            self.assertEqual(self.chat(base,page.name,action="confirm",dialog=second,request=ids[1])[0], 200)
+            status, fresh = self.chat(base,page.name,action="confirm",dialog=first,request=ids[0])
+            self.assertEqual((status, fresh["quote"]), (409, "Правка"))
+            self.chat(base,page.name,action="ask",dialog=first,command="Повтори")
+            self.assertEqual(requests[-1][1]["selection"], "Правка")
+            self.assertEqual(requests[-1][1]["html"], page.read_bytes().decode())
+
+    def test_expired_request_releases_dialog_and_cancels_generation(self):
+        page = self.create("Тема")
+        started, cancelled = threading.Event(), threading.Event()
+        def adapter(action, rid, data):
+            if action == "cancel":
+                cancelled.set()
+            else:
+                started.set()
+                cancelled.wait(3)
+            return dict(action="replace",text="Поздний ответ",diagram=None)
+        chats = selection_chat.Chats(None, adapter, ttl=0)
+        dialog = chats.handle(page, {"action":"open","target":self.address(page)})["dialog"]
+        before = page.read_bytes()
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(chats.handle, page, dict(action="ask", command="Жди", dialog=dialog))
+            self.assertTrue(started.wait(2))
+            chats.expire()
+            self.assertTrue(cancelled.is_set())
+            with self.assertRaises(selection_chat.ChatError):
+                pending.result()
+        self.assertFalse(chats.dialogs)
+        self.assertEqual(page.read_bytes(), before)
+
+    def test_open_selection_from_stale_representation_and_moved_diagram_undo(self):
+        page = self.create("Тема")
+        self.cli("index")
+        diagram = dict(kind="seq", nodes=["Один","Два"], edges=[dict(start=0,end=1,label="Шаг")])
+        with self.chat_server(lambda *_: dict(action="append_diagram",text="Схема",diagram=diagram)) as (base,_):
+            with urlopen(base+"/"+page.name) as response:
+                self.assertIn(b"wisp-selection",response.read())
+            target = self.address(page)
+            page.write_text(page.read_text().replace("</section>", "<p>Чужой текст</p></section>"))
+            status, opened = self.chat(base,page.name,action="open",target=target)
+            self.assertEqual((status,opened["current"]["quote"]), (200,"Тема"))
+            def post(action, **args):
+                return self.chat(base,page.name,action=action,dialog=opened["dialog"],**args)
+            status, pending = post("ask",command="Нарисуй диаграмму")
+            self.assertEqual(status,200)
+            self.assertEqual(post("confirm",request=pending["request"])[0],200)
+            source = page.read_text()
+            figure = re.search(r"<figure data-wisp-figure=.*?</figure>",source,re.S)[0]
+            page.write_text(source.replace(figure,"").replace('<footer class="foot">',figure+'<footer class="foot">'))
+            before = [p.read_bytes() for p in (page,self.index)]
+            self.assertEqual(post("undo")[0],409)
+            self.assertEqual([p.read_bytes() for p in (page,self.index)],before)
     def test_move_preserves_links_metadata_and_index(self):
         target = self.create("Шина")
         ref = self.create("Обзор")
@@ -65,16 +221,22 @@ class ServerTest(WikiCase):
         self.assertEqual([p.read_bytes() for p in (page, self.index, occupied)], before)
 
     def test_serves_index_and_notes_with_query_strings(self):
-        page = self.create("Заметка")
+        page = self.html / "папка" / self.create("Заметка", "--folder", "папка").name
         self.cli("index")
+        before = [p.read_bytes() for p in (page, self.index)]
+        note_url = "/" + quote("папка/zametka.html") + "?theme=dark"
         with self.server() as base:
-            for path, expected in (("/?q=test", self.index), ("/zametka.html?theme=dark", page)):
-                with self.subTest(path=path), urlopen(base + path, timeout=5) as response:
-                    self.assertEqual(response.headers["Cache-Control"], "no-store")
-                    self.assertEqual(response.read(), expected.read_bytes())
-            with urlopen(Request(base + "/zametka.html", method="HEAD"), timeout=5) as response:
-                self.assertEqual(int(response.headers["Content-Length"]), page.stat().st_size)
+            with urlopen(base + "/?q=test", timeout=5) as response:
+                self.assertEqual(response.read(), before[1])
+            with urlopen(base + note_url, timeout=5) as response:
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                served = response.read()
+                self.assertIn(b'/wisp-selection.js', served)
+                self.assertIn(b'<!--wisp-text:', served)
+            with urlopen(Request(base + note_url, method="HEAD"), timeout=5) as response:
+                self.assertEqual(int(response.headers["Content-Length"]), len(served))
                 self.assertEqual(response.read(), b"")
+            self.assertEqual([p.read_bytes() for p in (page,self.index)], before)
             (self.html / "_draft.html").write_text("Черновик")
             with self.assertRaises(HTTPError) as error:
                 urlopen(base + "/_draft.html", timeout=5)
@@ -142,7 +304,9 @@ class ServerTest(WikiCase):
         with self.server() as base:
             old = quote(folder + "/shina.html")
             with urlopen(base + "/" + old, timeout=5) as response:
-                self.assertEqual(response.read(), target.read_bytes())
+                source = re.sub(rb'<!--wisp-text:\d+-->|<script src="/wisp-selection\.js"[^>]*></script>',
+                                b"", response.read())
+                self.assertEqual(source, target.read_bytes())
             self.assertEqual(self.request(base, "PATCH", old, "Index")[0], 409)
             status, payload = self.request(base, "PATCH", old, "Контроллер")
             self.assertEqual((status, json.loads(payload)), (200, {"file": folder + "/kontroller.html"}))
