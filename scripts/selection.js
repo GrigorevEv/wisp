@@ -51,9 +51,29 @@
     const m = prev?.nodeType === Node.COMMENT_NODE && /^wisp-text:(\d+)$/.exec(prev.data);
     return m ? Number(m[1]) : null;
   }
+  // На концах выделения браузер может захватить отступы между блоками.
+  function sameWidgetEdge(range, whole, start) {
+    const order = range.compareBoundaryPoints(start ? Range.START_TO_START : Range.END_TO_END,whole);
+    if (!order) return true;
+    const [left,right] = order < 0 ? [range,whole] : [whole,range];
+    const gap = document.createRange();
+    const node = start ? "startContainer" : "endContainer", offset = start ? "startOffset" : "endOffset";
+    gap.setStart(left[node],left[offset]);
+    gap.setEnd(right[node],right[offset]);
+    const part = gap.cloneContents();
+    for (const el of part.querySelectorAll("script,style,template,[hidden],input[type=hidden]")) el.remove();
+    return !part.textContent.trim() && !part.querySelector("button,input,select,textarea,img,svg");
+  }
   function address(range) {
     const root = document.querySelector(".wrap");
     if (!root?.contains(range.commonAncestorContainer)) return null;
+    for (const widget of root.querySelectorAll("[data-wisp-widget]")) {
+      if (!range.intersectsNode(widget)) continue;
+      const whole = document.createRange();
+      whole.selectNodeContents(widget);
+      if (sameWidgetEdge(range,whole,true) && sameWidgetEdge(range,whole,false))
+        return {widget:Number(widget.dataset.wispWidget), revision};
+    }
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let first, last;
     while (walker.nextNode()) {
@@ -79,7 +99,7 @@
       (a.nodeType !== 1 || a.id === b.id);
   }
   // Сопоставляем авторские узлы с живыми. Движок схем добавляет в DOM свои элементы.
-  function updateChildren(live, before, after) {
+  function updateChildren(live, before, after, restored) {
     if (before.isEqualNode(after)) return;
     const pairs = [];
     let cursor = live.firstChild;
@@ -92,6 +112,13 @@
     let i = 0;
     for (const fresh of after.childNodes) {
       let pair = pairs[i];
+      if (fresh === restored?.fresh) {
+        const {node,original} = restored;
+        node.dataset.wispWidget = fresh.dataset.wispWidget;
+        updateChildren(node,original,fresh);
+        live.insertBefore(node,pair?.node || null);
+        continue;
+      }
       if (pair && !sameKind(pair.old,fresh)) {
         const next = pairs.findIndex((p,j) => j > i && p.old.isEqualNode(fresh));
         if (next >= 0) {
@@ -109,14 +136,25 @@
       if (fresh.nodeType !== 1) { node.data = fresh.data; continue; }
       for (const attr of pair.old.attributes) if (!fresh.hasAttribute(attr.name)) node.removeAttribute(attr.name);
       for (const attr of fresh.attributes) if (attr.value !== pair.old.getAttribute(attr.name)) node.setAttribute(attr.name,attr.value);
-      updateChildren(node,pair.old,fresh);
+      updateChildren(node,pair.old,fresh,restored);
     }
     while (i < pairs.length) pairs[i++].node?.remove();
   }
-  function restore(chat, result) {
+  function restore(chat, result, undo = false) {
     const priorY = chat.range.getBoundingClientRect().top;
     const fresh = parseView(result.view);
-    if (revision !== result.revision) updateChildren(document.querySelector(".wrap"), chat.view, fresh);
+    const selector = pos => '[data-wisp-widget="'+pos+'"]';
+    if (result.replacedWidget && chat.widget) {
+      const original = chat.view.querySelector(selector(chat.widget.dataset.wispWidget));
+      chat.removed = {node:chat.widget, original};
+      original.remove();
+      chat.widget.remove();
+    }
+    const restored = undo && chat.removed && result.widget != null
+      ? {...chat.removed, fresh:fresh.querySelector(selector(result.widget))} : null;
+    if (revision !== result.revision) updateChildren(document.querySelector(".wrap"), chat.view, fresh, restored);
+    if (restored) chat.removed = null;
+    chat.widget = result.widget == null ? null : document.querySelector(selector(result.widget));
     chat.view = fresh;
     revision = result.revision;
     for (const data of document.querySelectorAll("figure script[data-wisp-kind]")) {
@@ -126,7 +164,9 @@
     }
     if (result.entry && parent !== window) parent.postMessage({wiki:"entry",entry:result.entry},location.origin);
     const range = document.createRange();
-    if (result.figure && document.getElementById(result.figure)) {
+    if (chat.widget) {
+      range.selectNodeContents(chat.widget);
+    } else if (result.figure && document.getElementById(result.figure)) {
       range.selectNode(document.getElementById(result.figure).closest("figure"));
     } else if (result.target) {
       const nodes = new Map();
@@ -165,7 +205,7 @@
         if (active !== chat) return;
         chat.confirmation = null;
       }
-      if (result.view) restore(chat,result);
+      if (result.view) restore(chat,result,undo);
       const line = ui.createElement("div");
       line.textContent = undo ? "Правка отменена." : command+"\n"+result.text;
       chat.log.append(line);
@@ -201,6 +241,7 @@
     const chat = {panel,range,input:panel.querySelector("input"),log:panel.querySelector("[role=log]"),
       output:panel.querySelector("output"),undo:panel.querySelector("#wisp-undo"),retry:panel.querySelector("#wisp-retry"),
       discuss:panel.querySelector("#wisp-discuss")};
+    chat.widget = target.widget == null ? null : document.querySelector('[data-wisp-widget="'+target.widget+'"]');
     active = chat;
     highlight(chat,range);
     chat.input.focus({preventScroll:true});
