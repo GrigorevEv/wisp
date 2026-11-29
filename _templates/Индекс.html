@@ -408,21 +408,22 @@ pre.wg-code .fn { display: block; margin: 0 -8px; padding: 0 8px; border-radius:
 pre.wg-code .fn.hit { background: var(--accent-soft); }
 pre.wg-code .c { color: var(--muted); }
 </style>
-<style>
-#note-menu {
+<style id="wiki-sidebar-css">
+#note-menu, #directory-menu {
   position: fixed; inset: auto; margin: 0; padding: 4px;
   border: 1px solid var(--border); border-radius: 8px;
   background: var(--surface); color: var(--text); box-shadow: 0 4px 14px #0002;
 }
-#note-menu button {
+#note-menu button, #directory-menu button {
   display: block; width: 100%; text-align: left;
   padding: 6px 12px; border: 0; border-radius: 4px; background: transparent;
   color: inherit; font: inherit; cursor: pointer;
 }
-#note-menu button:is(:hover, :focus-visible) { background: var(--accent-soft); }
-</style>
-<style id="wiki-sidebar-css">
-#note-menu { max-width: 95vw; max-height: 80vh; overflow: auto; }
+#note-menu button:is(:hover, :focus-visible), #directory-menu button:is(:hover, :focus-visible) { background: var(--accent-soft); }
+#directory-actions { padding: 0 10px 6px; }
+#directory-actions .ix-btn, .directory-more { font-size: 13px; }
+.directory-more { float: right; padding: 0 8px; line-height: 1.4; }
+#note-menu, #directory-menu { max-width: 95vw; max-height: 80vh; overflow: auto; }
 #move-folders button:disabled { color: var(--muted); cursor: default; }
 #move-folders button:disabled::before { content: "✓ "; }
 .ix-list .drop-folder, .ix-tabs .drop-folder { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -454,11 +455,21 @@ body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px)
     <nav class="ix-tabs" id="tabs" aria-label="Вкладки"></nav>
     <button class="ix-btn" id="toggle" type="button" aria-label="Свернуть список" aria-expanded="true">«</button>
   </div>
+  <div id="directory-actions" hidden>
+    <button id="create-tab" class="ix-btn" type="button">Создать вкладку</button>
+    <button id="create-section" class="ix-btn" type="button">Создать раздел</button>
+    <button id="tab-menu" class="ix-btn" type="button" aria-label="Действия вкладки" aria-controls="directory-menu">⋯</button>
+  </div>
   <label class="ix-search"><input id="q" type="search" placeholder="Поиск: термин, алиас, текст…" autocomplete="off" spellcheck="false" aria-label="Поиск"><kbd>/</kbd></label>
   <div class="ix-count" id="stats"></div>
   <ul class="ix-list" id="list"></ul>
   <button id="delete-note" type="button" hidden>Удалить заметку</button>
 </aside>
+<div id="directory-menu" popover>
+  <button id="directory-create" type="button">Создать раздел</button>
+  <button id="directory-rename" type="button">Переименовать</button>
+  <button id="directory-delete" type="button">Удалить</button>
+</div>
 <div id="note-menu" popover>
   <section id="note-actions">
     <button id="menu-rename" type="button">Переименовать</button>
@@ -503,6 +514,9 @@ function url(p, id) {
 function parentFolder(path) { return path.slice(0, Math.max(0, path.lastIndexOf("/"))); }
 var folders = JSON.parse($("wiki-folders") ? $("wiki-folders").textContent : "[]");
 var expanded = new Set();
+var directoryActions = $("directory-actions"), directoryMenu = $("directory-menu");
+var canEditDirectories = location.protocol === "http:" && location.hostname === "127.0.0.1";
+directoryActions.hidden = !canEditDirectories;
 /* Как в Obsidian: цифры, латиница, затем кириллица. */
 function cmpTitle(a, b) { return a.title.localeCompare(b.title, "en", { sensitivity: "base", numeric: true }); }
 function plural(n, a, b, c) { var m = n % 10, h = n % 100; return m === 1 && h !== 11 ? a : m >= 2 && m <= 4 && (h < 10 || h >= 20) ? b : c; }
@@ -590,6 +604,8 @@ function pageByUrl(address) {
 }
 function setTab(t) {
   tab = tabs.includes(t) ? t : tabs[0] || "";
+  directoryActions.dataset.folder = tab;
+  $("create-section").hidden = $("tab-menu").hidden = !tab;
   [].forEach.call($("tabs").querySelectorAll("[data-tab]"), function (b) {
     var on = b.getAttribute("data-tab") === tab;
     b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
@@ -620,8 +636,11 @@ function treeRows(pages) {
   pages.forEach(function (p) { append(notes, parentFolder(p.file), p); });
   function rows(parent) {
     var subfolders = (children.get(parent) || []).map(function (f) {
+      var name = esc(f.slice(f.lastIndexOf("/") + 1));
+      var more = canEditDirectories ? '<button class="ix-btn directory-more" type="button" aria-label="Действия раздела «' +
+        name + '»" aria-controls="directory-menu">⋯</button>' : "";
       return '<li><details data-folder="' + esc(f) + '"' + (expanded.has(f) ? ' open' : '') + '><summary>' +
-        esc(f.slice(f.lastIndexOf("/") + 1)) + '</summary><ul>' + rows(f) + '</ul></details></li>';
+        name + more + '</summary><ul>' + rows(f) + '</ul></details></li>';
     });
     var items = (notes.get(parent) || []).map(function (p) { return "<li>" + item(p) + "</li>"; });
     return subfolders.concat(items).join("");
@@ -714,9 +733,9 @@ $("list").addEventListener("click", function (ev) {
 });
 var noteMenu = $("note-menu");
 
-function positionMenu(x, y) {
-  noteMenu.style.left = Math.max(0, Math.min(x, innerWidth - noteMenu.offsetWidth)) + "px";
-  noteMenu.style.top = Math.max(0, Math.min(y, innerHeight - noteMenu.offsetHeight)) + "px";
+function positionMenu(menu, x, y) {
+  menu.style.left = Math.max(0, Math.min(x, innerWidth - menu.offsetWidth)) + "px";
+  menu.style.top = Math.max(0, Math.min(y, innerHeight - menu.offsetHeight)) + "px";
 }
 function showNoteMenu(ev) {
   var row = ev.target.closest("li.res") || ev.target.closest("li");
@@ -727,17 +746,92 @@ function showNoteMenu(ev) {
   $("note-actions").hidden = false;
   $("move-folders").hidden = true;
   noteMenu.showPopover();
-  positionMenu(ev.clientX, ev.clientY);
+  positionMenu(noteMenu, ev.clientX, ev.clientY);
   $("menu-rename").focus({ preventScroll: true });
 }
 $("list").addEventListener("contextmenu", showNoteMenu);
 $("recent").addEventListener("contextmenu", showNoteMenu);
 function closeNoteMenu() {
+  if (directoryMenu.hidePopover) directoryMenu.hidePopover();
   if (noteMenu.hidePopover) noteMenu.hidePopover();
 }
 $("list").addEventListener("scroll", closeNoteMenu);
 window.addEventListener("blur", closeNoteMenu);
 window.addEventListener("resize", closeNoteMenu);
+function showDirectoryMenu(folder, x, y) {
+  if (!canEditDirectories || !folder) return;
+  directoryMenu.dataset.folder = folder;
+  var section = !!parentFolder(folder);
+  $("directory-rename").textContent = section ? "Переименовать раздел" : "Переименовать вкладку";
+  $("directory-delete").textContent = section ? "Удалить раздел" : "Удалить вкладку";
+  directoryMenu.showPopover();
+  positionMenu(directoryMenu, x, y);
+  $("directory-create").focus({ preventScroll: true });
+}
+function openDirectoryMenu(button, folder) {
+  var rect = button.getBoundingClientRect();
+  showDirectoryMenu(folder, rect.left, rect.bottom);
+}
+$("tab-menu").addEventListener("click", function () { openDirectoryMenu(this, tab); });
+$("list").addEventListener("click", function (ev) {
+  var button = ev.target.closest("button.directory-more");
+  if (!button) return;
+  ev.preventDefault();
+  openDirectoryMenu(button, button.closest("details").dataset.folder);
+});
+[$("list"), $("tabs")].forEach(function (container) {
+  container.addEventListener("contextmenu", function (ev) {
+    var row = ev.target.closest("summary, [data-tab], button.ix-folder-result");
+    if (!row || !canEditDirectories) return;
+    ev.preventDefault();
+    showDirectoryMenu(row.dataset.tab || row.closest("[data-folder]").dataset.folder, ev.clientX, ev.clientY);
+  });
+});
+async function editDirectory(action, folder, suggestion) {
+  closeNoteMenu();
+  var label = folder.split("/").pop(), section = action === "create" ? !!folder : !!parentFolder(folder);
+  var data = { action: action, folder: folder };
+  if (action === "delete") {
+    if (!confirm("Удалить " + (section ? "раздел" : "вкладку") + " «" + label + "»?")) return;
+  } else {
+    var question = (action === "rename" ? "Новое имя " : "Имя ") + (section ? "раздела" : "вкладки");
+    if (suggestion) question = "Это имя уже занято. Введите другое имя.";
+    var name = prompt(question, suggestion || (action === "rename" ? label : ""));
+    if (name === null) return;
+    data.name = name.trim();
+  }
+  try {
+    var response = await fetch("/directories", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(data)});
+    var result = await response.json();
+    if (response.status === 409 && action !== "delete") {
+      var parent = action === "create" ? folder : parentFolder(folder), number = 2;
+      var prefix = parent ? parent + "/" : "";
+      while (folders.includes(prefix + data.name + " " + number)) number++;
+      return editDirectory(action, folder, data.name + " " + number);
+    }
+    if (!response.ok) { alert(result.error); return; }
+    var focusFolder = result.folder;
+    var state = new URLSearchParams();
+    state.set("t", focusFolder.split("/")[0]);
+    if (focusFolder) state.set("d", focusFolder);
+    if (shown && action === "rename") {
+      if (current.startsWith(folder + "/")) {
+        shown = url({file: focusFolder + current.slice(folder.length)}) + shown.slice(shown.split("#")[0].length);
+      }
+      state.set("p", shown);
+    }
+    history.replaceState(null, "", location.pathname + "#" + state);
+    location.reload();
+  } catch (err) {
+    alert("Не удалось сохранить изменения. Проверьте соединение с Wisp.");
+  }
+}
+$("create-tab").addEventListener("click", function () { editDirectory("create", ""); });
+$("create-section").addEventListener("click", function () { editDirectory("create", tab); });
+$("directory-create").addEventListener("click", function () { editDirectory("create", directoryMenu.dataset.folder); });
+$("directory-rename").addEventListener("click", function () { editDirectory("rename", directoryMenu.dataset.folder); });
+$("directory-delete").addEventListener("click", function () { editDirectory("delete", directoryMenu.dataset.folder); });
 function reloadChangedPage(page, result) {
   if (current === page.file) shown = url(result) + shown.slice(shown.split("#")[0].length);
   saveHash();
@@ -779,7 +873,7 @@ $("menu-move").addEventListener("click", function () {
   });
   $("note-actions").hidden = true;
   list.hidden = false;
-  positionMenu(noteMenu.offsetLeft, noteMenu.offsetTop);
+  positionMenu(noteMenu, noteMenu.offsetLeft, noteMenu.offsetTop);
   var firstFolder = list.querySelector("button:enabled");
   if (firstFolder) firstFolder.focus();
 });
@@ -949,6 +1043,10 @@ setCollapsed(saved === "collapsed");
 var hp = new URLSearchParams(location.hash.slice(1)), q0 = new URLSearchParams(location.search).get("q");
 var savedTab = null;
 try { savedTab = localStorage.getItem("wiki-tab"); } catch (e) {}
+var focusFolder = hp.get("d");
+if (folders.includes(focusFolder)) {
+  for (var parent = focusFolder; parent; parent = parentFolder(parent)) expanded.add(parent);
+}
 var p0 = pageByUrl(hp.get("p"));
 setTab(hp.get("t") || (p0 ? tabOf(p0) : savedTab));
 if (q0 || hp.get("q")) $("q").value = q0 || hp.get("q");

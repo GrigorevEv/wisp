@@ -31,6 +31,7 @@ html/index.html. Скрипт копирует их и проверяет стр
 import argparse
 import concurrent.futures
 import datetime as dt
+import errno
 import html
 import io
 import json
@@ -41,7 +42,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -996,7 +997,8 @@ def sync_index_navigation(source):
         source = re.sub(r'<li(?: id="wiki-tree-help">|>Вкладки над списком:).*?</li>',
                         lambda m: help_item[0], source, count=1, flags=re.S)
     for tag, ident, closing in (("style", "wiki-sidebar-css", "</head>"),
-                                ("div", "note-menu", "<main"),
+                                ("div", "directory-actions", '<label class="ix-search"'),
+                                ("div", "directory-menu", "<main"), ("div", "note-menu", "<main"),
                                 ("script", "wiki-navigation", "</body>"), ("script", "wiki-sidebar", "</body>")):
         new = block(template, tag, ident)
         if not new:
@@ -1628,16 +1630,20 @@ class MoveLinks(HTMLParser):
 
 
 def move_note_links(source, path, output, moves):
+    return rewrite_local_links(source, path, output, lambda target: moves.get(target, target))
+
+
+def rewrite_local_links(source, path, output, relocate):
     def rebase(href):
         address, suffix = re.match(r"([^?#]*)(.*)", href, re.S).groups()
         if not address or address.startswith("//") or re.match(r"^[a-z][a-z0-9+.-]*:", address, re.I):
             return href
         if address.startswith("/"):
             absolute = HTML_DIR / posixpath.normpath(unquote(address)).lstrip("/")
-            target = moves.get(absolute, absolute)
+            target = relocate(absolute)
             return "/" + quote(page_key(target)) + suffix if target != absolute else href
         absolute = Path(os.path.normpath(path.parent / unquote(address)))
-        target = moves.get(absolute, absolute)
+        target = relocate(absolute)
         if output.parent == path.parent and target == absolute:
             return href
         new = relative_href(target, output.parent)
@@ -1781,6 +1787,73 @@ def publish(updates, *, original=None, destination=None, keep_others=False, pres
             raise
 
 
+def replace_directory(path, original, destination):
+    return destination / path.relative_to(original) if path.is_relative_to(original) else path
+
+
+def change_directory(action, folder, name=None):
+    if action not in ("create", "rename", "delete") or not isinstance(folder, str):
+        raise ValueError("Недопустимая команда.")
+    if not folder and action != "create":
+        raise ValueError("Выберите вкладку или раздел.")
+    directory = note_folder(folder.split("/") if folder else ())
+    if not directory.is_dir():
+        raise FileNotFoundError()
+    if action != "delete":
+        if not isinstance(name, str):
+            raise ValueError("Введите имя.")
+        name = name.strip()
+        if not valid_folder_part(name) or len(name.encode()) > 255:
+            raise ValueError("Недопустимое имя. Введите другое имя.")
+        parent = directory if action == "create" else directory.parent
+        destination = parent / name
+        if action == "rename" and destination == directory:
+            return folder
+        if os.path.lexists(destination):
+            raise FileExistsError("Это имя уже занято. Введите другое имя.")
+
+    index = read(INDEX)
+    require_tree_format(index)
+    with ExitStack() as rollback:
+        if action == "create":
+            destination.mkdir()
+            rollback.callback(destination.rmdir)
+        elif action == "rename":
+            directory.rename(destination)
+            rollback.callback(destination.rename, directory)
+        else:
+            mode = directory.stat().st_mode
+            try:
+                directory.rmdir()
+            except OSError as exc:
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise FileExistsError("Сначала переместите или удалите содержимое.") from exc
+                raise
+            rollback.callback(directory.mkdir, mode)
+            destination = directory.parent
+
+        def relocate(path):
+            return replace_directory(path, directory, destination)
+
+        paths, folders = vault_contents()
+        updates, entries = {}, []
+        for path in paths:
+            source = path.read_bytes().decode("utf-8")
+            if action == "rename":
+                previous = replace_directory(path, destination, directory)
+                revised = rewrite_local_links(source, previous, path, relocate)
+                if revised != source:
+                    updates[path] = revised
+                    source = revised
+            entries.append(index_entry(path, source))
+        if action == "rename":
+            index = rewrite_local_links(index, INDEX, INDEX, relocate)
+        updates[INDEX] = update_index(index, entries, folders)
+        publish(updates, keep_others=True)
+        rollback.pop_all()
+    return page_key(destination) if destination != HTML_DIR else ""
+
+
 def save_selection(page, transform):
     with wiki_write_lock():
         index = INDEX.read_bytes().decode()
@@ -1849,13 +1922,8 @@ class WikiHandler(SimpleHTTPRequestHandler):
             return super().send_head()
         if page == INDEX:
             source = page.read_bytes()
-            if TREE_FORMAT.encode() in source and b'm.wiki === "entry"' not in source:
-                # Старой главной нужен обработчик обновления поиска уже при первом открытии.
-                text = source.decode()
-                old = block(text, "script", "wiki-navigation")
-                if old:
-                    current = block(read(TEMPLATE.with_name("Индекс.html")), "script", "wiki-navigation")
-                    source = (text[:old.start()] + current[0] + text[old.end():]).encode()
+            if TREE_FORMAT.encode() in source and b'<div id="directory-menu"' not in source:
+                source = sync_index_navigation(source.decode()).encode()
             return self.representation(source, "text/html; charset=utf-8")
         doc = selection.Document(page.read_bytes().decode())
         if self.command == "GET":
@@ -1873,10 +1941,15 @@ class WikiHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         return io.BytesIO(payload)
 
-    def requested_note(self, prefix="/notes/"):
+    def local_writer(self):
         host = "127.0.0.1:%d" % self.server.server_port
         if self.headers.get("Host") != host or self.headers.get("Origin") != "http://" + host:
             self.send_error(403)
+            return False
+        return True
+
+    def requested_note(self, prefix="/notes/"):
+        if not self.local_writer():
             return
         page = self.served_path(self.path[len(prefix):]) if self.path.startswith(prefix) else None
         if page is None or page.name == INDEX.name:
@@ -1884,7 +1957,32 @@ class WikiHandler(SimpleHTTPRequestHandler):
             return
         return page
 
+    def directory_command(self):
+        if not self.local_writer():
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 8192:
+                raise ValueError("Недопустимый размер запроса.")
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError("Недопустимый запрос.")
+            with wiki_write_lock():
+                folder = change_directory(data.get("action"), data.get("folder"), data.get("name"))
+            status, response = 200, {"folder": folder}
+        except FileExistsError as exc:
+            status, response = 409, {"error": str(exc)}
+        except FileNotFoundError:
+            status, response = 404, {"error": "Вкладка или раздел больше не существует."}
+        except ValueError as exc:
+            status, response = 400, {"error": str(exc)}
+        except OSError:
+            status, response = 500, {"error": "Не удалось сохранить изменения."}
+        self.send_json(status, response)
+
     def do_POST(self):
+        if self.path == "/directories":
+            return self.directory_command()
         page = self.requested_note("/chat/")
         if page is None:
             return
@@ -1905,6 +2003,9 @@ class WikiHandler(SimpleHTTPRequestHandler):
             status, response = 400, {"error": str(exc)}
         except OSError:
             status, response = 500, {"error": "Не удалось прочитать или сохранить заметку."}
+        self.send_json(status, response)
+
+    def send_json(self, status, response):
         payload = json.dumps(response, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
