@@ -35,6 +35,7 @@ import errno
 import html
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -42,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager
 from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -112,8 +114,7 @@ SECTIONS = {
     ("Встречи", ""): [],
 }
 SECTION_OF = {name: key for key, names in SECTIONS.items() for name in names}
-# Папка заметок встреч (их создаёт Spook, оформляет скилл spook-lecture) и её раздел — он же третья вкладка
-# главной. Имя Заметки начинается с «ГГГГ-ММ-ДД ЧЧ-ММ» (начало Сессии), поэтому вкладка сортируется по имени.
+# Папка импорта заметок встреч из Spook.
 LECTURES_DIR = "lectures"
 MEETINGS = "Встречи"
 GENERAL = "База знаний"
@@ -253,12 +254,9 @@ def initial_tab(section):
     return section if section in ("Работа", MEETINGS) else GENERAL
 
 
-def today():
-    return dt.date.today().isoformat()
-
-
-def mdate(path):
-    return dt.date.fromtimestamp(path.stat().st_mtime).isoformat()
+def note_dates(stamp=None):
+    stamp = time.time() if stamp is None else stamp
+    return {"updated": dt.date.fromtimestamp(stamp).isoformat(), "updatedAt": stamp}
 
 
 def read(p):
@@ -797,6 +795,8 @@ def build_page(meta, h1, sub_html, intro_html, sections, summary, md_rel=None, s
         secs = ('<section class="card" id="содержание">\n<h2>Содержание</h2>\n'
                 '<ol class="toc">\n%s\n</ol>\n</section>\n\n' % items) + secs
     jmeta = {k: meta.get(k) for k in META_KEYS}
+    if "updatedAt" in meta:
+        jmeta["updatedAt"] = meta["updatedAt"]
     if md_rel:
         jmeta["md"] = md_rel
     payload = json.dumps(jmeta, ensure_ascii=False).replace("</", "<\\/")
@@ -865,7 +865,7 @@ def cmd_create(args):
     if any(name.casefold() == existing.casefold() for existing in all_pages()):
         raise SystemExit("уже есть заметка %s" % name)
     meta = {"title": name, "section": args.section, "sub": args.sub, "aliases": args.alias,
-            "tags": args.tag, "term": "термин" in args.tag, "updated": today()}
+            "tags": args.tag, "term": "термин" in args.tag, **note_dates()}
     used_ids = {"содержание", "wiki-css", "wiki-engine", "wiki-meta", "wiki-tips"}
     sections = []
     for heading in args.heading:
@@ -957,7 +957,7 @@ def cmd_new(args):
             "title": name, "aliases": fm.get("aliases") or [], "tags": fm.get("tags") or [],
             "term": bool(re.match(r"^\*\*.+?\*\*", first)) and len(text.encode("utf-8")) < TERM_MAX,
             "section": section, "sub": sub or "", "order": None, "level": None, "status": None,
-            "parent": None, "source": None, "version": None, "md": rel, "updated": mdate(path),
+            "parent": None, "source": None, "version": None, "md": rel, **note_dates(path.stat().st_mtime),
         }
         if isinstance(meta["aliases"], str):
             meta["aliases"] = [meta["aliases"]]
@@ -996,6 +996,8 @@ def sync_index_navigation(source):
     if help_item:
         source = re.sub(r'<li(?: id="wiki-tree-help">|>Вкладки над списком:).*?</li>',
                         lambda m: help_item[0], source, count=1, flags=re.S)
+    source = source.replace("<li>Слева — заметки по алфавиту. Заметка открывается здесь, справа.</li>",
+                            "<li>Выберите заметку в списке слева, чтобы открыть её справа.</li>", 1)
     for tag, ident, closing in (("style", "wiki-sidebar-css", "</head>"),
                                 ("div", "directory-actions", '<label class="ix-search"'),
                                 ("div", "directory-menu", "<main"), ("div", "note-menu", "<main"),
@@ -1157,13 +1159,13 @@ def cmd_links(args):
                 raise SystemExit("%s: нет названия в wiki-meta" % p.name)
             # После прямой правки HTML прежний файл Obsidian остаётся в архиве.
             meta.pop("md", None)
-            meta["updated"] = mdate(p)
+            meta.update(note_dates(p.stat().st_mtime))
             t = re.sub(r'(<footer class="foot">)источник: <a href="[^"]*\.md">.*?</a> · ',
                        r"\1", t, count=1, flags=re.S)
         elif not edited and VAULT is not None and meta.get("md"):
             mdp = VAULT / meta["md"]
             if mdp.is_file():
-                meta["updated"] = mdate(mdp)
+                meta.update(note_dates(mdp.stat().st_mtime))
         if meta != original_meta:
             t = set_json(t, "wiki-meta", meta)
         if meta.get("updated") and (name in edited or not edited):
@@ -1209,7 +1211,25 @@ def page_meta(path, source):
     return meta
 
 
-def index_entry(path, source, html_only=True):
+def valid_timestamp(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def legacy_note_time(path, updated):
+    # Wisp сохраняет mtime при технической перезаписи страницы и перемещении.
+    stamp = path.stat().st_mtime
+    if not updated:
+        return stamp
+    try:
+        date = dt.datetime.fromisoformat(updated)
+    except ValueError:
+        return stamp
+    if len(updated) > 10 or date.date() != dt.date.fromtimestamp(stamp):
+        return date.timestamp()
+    return stamp
+
+
+def index_entry(path, source, html_only=True, *, stored_path=None):
     meta = page_meta(path, source)
     heads = []
     for card_id, level, attrs, title in re.findall(
@@ -1219,19 +1239,50 @@ def index_entry(path, source, html_only=True):
             label = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", title))).strip()
             heads.append({"l": int(level), "id": anchor[1] if anchor else card_id, "t": label})
     mdp = VAULT / meta["md"] if not html_only and meta.get("md") else None
+    if mdp and mdp.is_file():
+        dates = note_dates(mdp.stat().st_mtime)
+    else:
+        stamp = meta.get("updatedAt")
+        if not valid_timestamp(stamp):
+            stamp = legacy_note_time(stored_path or path, meta.get("updated"))
+        dates = {"updated": meta.get("updated"), "updatedAt": stamp}
     return {
         "title": meta["title"], "file": page_key(path), "aliases": meta.get("aliases") or [],
         "tags": meta.get("tags") or [], "term": bool(meta.get("term")), "section": meta.get("section") or "",
         "sub": meta.get("sub") or "", "order": meta.get("order"), "level": meta.get("level"),
         "status": meta.get("status"), "summary": description(source), "heads": heads,
-        "text": TextOf.get(source)[:TEXT_MAX], "updated": mdate(mdp) if mdp and mdp.exists() else meta.get("updated"),
+        "text": TextOf.get(source)[:TEXT_MAX], **dates,
     }
 
 
+def folder_times(source, folders):
+    times = {}
+    previous = get_json(source, "wiki-folder-times", {})
+    if not isinstance(previous, dict):
+        previous = {}
+    indexed_at = time.time()
+    for folder in folders:
+        if "/" not in folder:
+            continue
+        if valid_timestamp(previous.get(folder)):
+            times[folder] = previous[folder]
+            continue
+        directory = HTML_DIR / folder
+        if directory.is_dir():
+            stat = directory.stat()
+            times[folder] = getattr(stat, "st_birthtime", stat.st_mtime)
+        else:
+            # Перенос готовит индекс до создания новых каталогов.
+            times[folder] = indexed_at
+    return times
+
+
 def update_index(source, entries, folders):
-    if not block(source, "script", "wiki-folders"):
-        source = source.replace("</head>", '<script type="application/json" id="wiki-folders">[]</script>\n</head>', 1)
-    return set_json(set_json(source, "wiki-index", entries), "wiki-folders", folders)
+    for ident, value in (("wiki-folders", folders), ("wiki-folder-times", folder_times(source, folders))):
+        if not block(source, "script", ident):
+            source = source.replace("</head>", f'<script type="application/json" id="{ident}"></script>\n</head>', 1)
+        source = set_json(source, ident, value)
+    return set_json(source, "wiki-index", entries)
 
 
 def require_tree_format(source):
@@ -1435,7 +1486,9 @@ def cmd_check(args):
             if not only or only in own or only in clash:
                 errors.append("алиас «%s» у нескольких заметок: %s" % (k, ", ".join(sorted(own | set(clash)))))
     if index and (not only or only == "index"):
-        if get_json(index, "wiki-index") != expected_index or get_json(index, "wiki-folders", []) != vault_contents()[1]:
+        folders = vault_contents()[1]
+        if (get_json(index, "wiki-index") != expected_index or get_json(index, "wiki-folders", []) != folders
+                or get_json(index, "wiki-folder-times", {}) != folder_times(index, folders)):
             errors.append("данные поиска расходятся со страницами — запусти index")
     if args.render or args.screenshot:
         chrome = chrome_bin()
@@ -1571,7 +1624,7 @@ def cmd_migrate_tree(args):
         entries = []
         for i, (path, output) in enumerate(moves.items()):
             source = move_note_links(path.read_bytes().decode("utf-8"), path, output, moves)
-            entries.append(index_entry(output, source))
+            entries.append(index_entry(output, source, stored_path=path))
             os.link(path, originals / str(i))
             stage_text(path, drafts / str(i), source, keep_mtime=True)
         home = sync_index_navigation(move_note_links(index, INDEX, INDEX, moves))
@@ -1689,7 +1742,7 @@ def revise_note_links(source, meta, path, page, target, old_title, title):
         meta["parent"] = title
         revised = set_json(revised, "wiki-meta", meta)
     if path == page:
-        meta.update(title=title, updated=today())
+        meta.update(title=title, **note_dates())
         meta.pop("md", None)
         revised = set_json(revised, "wiki-meta", meta)
         for tag in ("title", "h1"):
@@ -1736,7 +1789,7 @@ def create_empty_note(title, folder):
         entry = index_entry(path, read(path))
         require_available_title(title, entry)
         entries.append(entry)
-    meta = {"title": title, "section": "Входящие", "updated": today()}
+    meta = {"title": title, "section": "Входящие", **note_dates()}
     source = build_page(meta, esc(title), "", "", [], "", directory=directory)
     entries.append(index_entry(target, source))
     index = update_index(index, sorted(entries, key=lambda e: e["file"]), folders)
@@ -1782,7 +1835,7 @@ def change_note(page, title=None, *, folder=None):
             revised = source
         if target and target != page:
             revised = move_note_links(revised, path, output, {page: target})
-        entries.append(index_entry(output, revised))
+        entries.append(index_entry(output, revised, stored_path=path))
         if revised != source or path != output:
             updates[output] = revised
     if folder is None:
@@ -1888,6 +1941,13 @@ def change_directory(action, folder, name=None):
             entries.append(index_entry(path, source))
         if action == "rename":
             index = rewrite_local_links(index, INDEX, INDEX, relocate)
+            times = get_json(index, "wiki-folder-times")
+            if isinstance(times, dict) and times:
+                moved = page_key(destination)
+                for key in list(times):
+                    if key == folder or key.startswith(folder + "/"):
+                        times[moved + key[len(folder):]] = times.pop(key)
+                index = set_json(index, "wiki-folder-times", times)
         updates[INDEX] = update_index(index, entries, folders)
         publish(updates, keep_others=True)
         rollback.pop_all()
@@ -1905,7 +1965,7 @@ def save_selection(page, transform):
         revised = transform(selection.Document(source))
         meta = page_meta(page, revised)
         meta.pop("md", None)
-        meta["updated"] = today()
+        meta.update(note_dates())
         revised = set_json(revised, "wiki-meta", meta)
         revised = re.sub(r'(<footer class="foot">)источник: <a href="[^"]*\.md">.*?</a> · ',
                          r"\1", revised, count=1, flags=re.S)
@@ -1962,7 +2022,8 @@ class WikiHandler(SimpleHTTPRequestHandler):
             return super().send_head()
         if page == INDEX:
             source = page.read_bytes()
-            if TREE_FORMAT.encode() in source and b'<button id="menu-create-note"' not in source:
+            if TREE_FORMAT.encode() in source and (
+                    b'<button id="menu-create-note"' not in source or b'sortControl.id = "tree-sort"' not in source):
                 source = sync_index_navigation(source.decode()).encode()
             return self.representation(source, "text/html; charset=utf-8")
         doc = selection.Document(page.read_bytes().decode())

@@ -108,6 +108,7 @@ class SelectionSaveTest(WikiCase):
     def test_search_undo_concurrent_edit_and_rollback(self):
         page = self.html / "папка" / self.create("Тема", "--folder", "папка").name
         self.cli("index")
+        previous_time = wiki.get_json(self.index.read_text(), "wiki-index")[0]["updatedAt"]
         with patch.object(wiki, "HTML_DIR", self.html), patch.object(wiki, "INDEX", self.index):
             doc = selection.Document(page.read_bytes().decode())
             run = next(r for r in doc.runs.values() if doc.source[r.start:r.end] == "Тема"
@@ -118,6 +119,7 @@ class SelectionSaveTest(WikiCase):
                 changes.append(selection.edit(current, target, {"action":"replace","text":"Пояснение","diagram":None}))
                 return changes[-1].source
             _, entry = wiki.save_selection(page, revise)
+            self.assertGreater(entry["updatedAt"], previous_time)
             self.assertIn("Пояснение", entry["text"])
             self.assertEqual(entry["summary"], "Пояснение")
             self.assertEqual(wiki.get_json(self.index.read_text(), "wiki-index"), [entry])
