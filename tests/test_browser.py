@@ -463,6 +463,70 @@ if (divider) {
         self.assertIn("<mark>Ёж</mark>", result)
         self.assertIn('href="%s#%s"' % (quote("База знаний/karty.html"), quote("ёж-в-лесу")), result)
 
+    @unittest.skipUnless(os.name == "posix", "для канала ввода Chrome нужна POSIX-оболочка")
+    def test_manage_tabs_and_sections_from_empty_index(self):
+        # Уже созданная главная получит новые команды при первом открытии через сервер.
+        source = self.index.read_text()
+        for ident in ("directory-actions", "directory-menu"):
+            source = re.sub(r'<div id="' + ident + r'"[^>]*>.*?</div>', "", source, count=1, flags=re.S)
+        self.index.write_text(source)
+
+        async def exercise(base):
+            async with self.browser(base + "/") as (_, evaluate):
+                async def click(selector):
+                    await evaluate(f"document.querySelector({json.dumps(selector)}).click()")
+
+                async def wait_for(condition):
+                    for _ in range(180):
+                        if await evaluate("document.body?.dataset.ready === '1' && (" + condition + ")"):
+                            return
+                        await asyncio.sleep(.03)
+                    self.fail(condition)
+
+                await evaluate("window.prompt = () => 'Работа'")
+                await click("#create-tab")
+                await wait_for("document.querySelector('#tabs .on')?.textContent === 'Работа'")
+                await evaluate("window.prompt = () => 'Архив'")
+                await click("#create-section")
+                await wait_for("document.querySelector('details[open]')?.dataset.folder === 'Работа/Архив'")
+                await evaluate("""window.prompt = (question, suggested) => {
+                    if (question.includes('занято')) { document.body.dataset.suggested = suggested; return null; }
+                    return 'Архив';
+                }""")
+                await click("#create-section")
+                await wait_for("document.body.dataset.suggested === 'Архив 2'")
+                await click("summary button")
+                await evaluate("window.prompt = () => 'Зима'")
+                await click("#directory-create")
+                await wait_for("document.querySelector('details[open] details[open]')?.dataset.folder === 'Работа/Архив/Зима'")
+                await click("#tab-menu")
+                await evaluate("window.prompt = () => 'Моя вкладка'")
+                await click("#directory-rename")
+                await wait_for("document.querySelector('#tabs .on')?.textContent === 'Моя вкладка'")
+                await click("#tab-menu")
+                await evaluate("window.confirm = () => true; window.alert = m => document.body.dataset.error = m")
+                await click("#directory-delete")
+                await wait_for("document.body.dataset.error?.includes('переместите или удалите')")
+                await click("summary button")
+                await evaluate("window.prompt = () => 'Весна'")
+                await click("#directory-rename")
+                await wait_for("document.querySelector('details[open]')?.dataset.folder === 'Моя вкладка/Весна'")
+                for selector, name in (("details details summary button", "Зима"), ("summary button", "Весна"),
+                                       ("#tab-menu", "Моя вкладка")):
+                    await click(selector)
+                    await evaluate("window.confirm = m => { document.body.dataset.confirm = m; return false }")
+                    await click("#directory-delete")
+                    self.assertIn(name, await evaluate("document.body.dataset.confirm"))
+                    await click(selector)
+                    await evaluate("window.confirm = () => true")
+                    await click("#directory-delete")
+                    await wait_for(f"!Array.from(document.querySelectorAll('#tabs [data-tab],details[data-folder]'))"
+                                   f".some(e => (e.dataset.tab || e.dataset.folder).split('/').pop() === {json.dumps(name)})")
+                self.assertTrue(await evaluate("document.querySelector('#create-tab').checkVisibility()"))
+        with self.server() as base:
+            asyncio.run(asyncio.wait_for(exercise(base), timeout=45))
+        self.assertEqual(wiki.get_json(self.index.read_text(), "wiki-folders"), [])
+
     def test_tabs_follow_directories_including_empty_tabs(self):
         self.assertNotIn("data-tab=", self.sidebar(""))
         self.legacy_tree()
