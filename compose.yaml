@@ -11,7 +11,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./scripts:/app/scripts:ro
-      - ./_templates/Индекс.html:/app/_templates/Индекс.html:ro
+      - ./_templates:/app/_templates:ro
       - ./html:/app/html
   codex:
     build:

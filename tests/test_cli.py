@@ -88,6 +88,9 @@ class CommandTest(WikiCase):
                 self.assertIn(message, output)
                 self.assertEqual({p.name: p.read_bytes() for p in self.html.rglob("*.html")}, before)
 
+        self.assertIn("уже есть", self.cli("create", "ЁЖ", "--folder", "Другая", "--section", "Входящие",
+                                          "--summary", "Текст", "--heading", "Пример", ok=False))
+
     def test_file_reports_existing_pages_and_missing_names_in_one_call(self):
         page = self.create("Ёж")
         output = self.cli("file", "архив/Ёж.md", "Ещё нет", "Ёж", ok=False)
