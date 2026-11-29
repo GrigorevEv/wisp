@@ -39,6 +39,17 @@ class AdapterTest(unittest.TestCase):
             self.data.update(html="<p>Свежий текст</p>", selection="Свежий текст",
                              command="Теперь короче", history=[{"answer":"Готово"}])
 
+    def test_empty_replacement_deletes_selection(self):
+        self.data["command"] = "убери этот интерактив"
+        reply = dict(action="replace", text="", diagram=None)
+        self.program.write_text("import pathlib,sys\n"
+            f"pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text({json.dumps(reply)!r})")
+        self.assertEqual(self.run_cli(), reply)
+        for invalid in (dict(reply, action="answer"), dict(reply, text="  "), dict(reply, text=None),
+                        dict(reply, action="append_diagram")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "формат"):
+                adapter.validate(invalid)
+
     def test_invalid_response_error_and_cancellation(self):
         self.program.write_text("import pathlib,sys\npathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text('{}')")
         with self.assertRaisesRegex(ValueError, "формат"):

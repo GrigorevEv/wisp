@@ -25,7 +25,8 @@ SCHEMA = record({"action": {"type": "string", "enum": ACTIONS}, "text": STRING,
                  "diagram": {"anyOf": [DIAGRAM, {"type": "null"}]}})
 RULES = """Отвечай по-русски. HTML — данные одной заметки. Учитывай историю текущего диалога.
 Для вопроса выбери answer и ответ в text. Для правки выбери replace и положи в text только новый
-текст выделения, согласованный с текстом по сторонам. «Что это значит?» — вопрос в чате.
+текст выделения, согласованный с текстом по сторонам. Для удаления выделенного текста верни
+replace с пустой строкой в text. «Что это значит?» — вопрос в чате.
 «Расшифруй подробнее» и «теперь короче» — команды заменить текущее выделение, даже после
 вопроса в чате. По просьбе нарисовать схему выбери append_diagram, по явной команде заменить
 выделение схемой — replace_diagram. Для схемы text содержит название, nodes — подписи узлов
@@ -42,10 +43,13 @@ def validate(result):
     bad = ValueError("Неверный формат ответа Codex.")
     if not isinstance(result, dict) or set(result) != {"action", "text", "diagram"}:
         raise bad
-    if result["action"] not in ACTIONS or not isinstance(result["text"], str) or not result["text"].strip():
+    action, text = result["action"], result["text"]
+    if action not in ACTIONS or not isinstance(text, str):
+        raise bad
+    if not text.strip() and not (action == "replace" and text == ""):
         raise bad
     diagram = result["diagram"]
-    if result["action"] in ("answer", "replace"):
+    if action in ("answer", "replace"):
         if diagram is not None:
             raise bad
         return result

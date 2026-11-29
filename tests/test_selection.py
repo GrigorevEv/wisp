@@ -62,6 +62,18 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(revised, note.read_bytes().replace("слово, слово".encode(),
                                                                  "слово, правка".encode()))
 
+    def test_undo_deletion_relocates_empty_paragraph_and_preserves_other_edits(self):
+        doc = selection.Document(SOURCE)
+        target = self.select(SOURCE, "новый абзац", 0, "новый абзац", 11, "новый абзац")
+        change = selection.edit(doc, target, dict(action="replace", text="", diagram=None))
+        self.assertIsNone(change.target)
+        self.assertIn("<p></p>", change.source)
+        other_edit = change.source.replace(" хвост", " конец")
+        self.assertEqual(change.undo(selection.Document(other_edit)), SOURCE.replace(" хвост", " конец"))
+        occupied = other_edit.replace("<p></p>", "<p>Чужая правка</p>")
+        with self.assertRaises(selection.Conflict):
+            change.undo(selection.Document(occupied))
+
     def test_text_diagrams_and_exact_inverse(self):
         source = SOURCE + wiki.block(wiki.TEMPLATE.read_text(), "script", "wiki-engine")[0]
         target = self.select(source, "слово,", 7, "слово,", 12, "слово")

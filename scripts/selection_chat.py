@@ -248,7 +248,7 @@ class Chats:
         dialog.request = ""
         dialog.pending = None
         response = self.state(dialog, doc, entry)
-        response["text"] = result["text"]
+        response["text"] = result["text"] or "Выделенный текст удалён."
         dialog.confirmed[rid] = response
         return response
 

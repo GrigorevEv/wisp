@@ -6,6 +6,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from typing import Optional
 
 if __package__:
     from .codex_adapter import validate
@@ -283,7 +284,7 @@ def diagram_html(source, result):
 @dataclass
 class Edit:
     source: str
-    target: Span
+    target: Optional[Span]
     inverse: Span
     original: str
     diagram_id: str
@@ -339,6 +340,8 @@ def edit(doc, target, result):
     if action == "append_diagram":
         a, b = target.locate(doc)
         active = revised.span(a, b, target.quote)
-    else:
+    elif value:
         active = revised.span(start+len(prefix), start+len(prefix)+len(value), result["text"])
+    else:
+        active = None
     return Edit(revised.source, active, inverse, doc.source[start:end], ident)
