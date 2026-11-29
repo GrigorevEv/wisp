@@ -18,6 +18,10 @@ Wisp — личная база знаний в автономных HTML-стр�
 
 ### Порядок работы
 
+Каждую новую задачу начинай в отдельном Git worktree в `.worktrees/<ветка>` основного репозитория. Все правки и проверки выполняй в worktree задачи. После открытия PR удали его worktree и локальную ветку. Для правок по ревью восстанови worktree из ветки PR и снова удали его и локальную ветку после push.
+
+После слияния PR в основном каталоге репозитория выполни `git checkout main && git pull --ff-only origin main`.
+
 Для разработки Wisp следуй `CONTRIBUTING.md`: там описаны обсуждение, выбор маршрута по типу issue, исследования, разбиение epic, проверки и merge. Этот порядок заменяет прежний маршрут в `docs/agents/workflow.md`. Для работы над содержанием заметок используй `skills/wiki/SKILL.md`.
 
 ### Issue tracker
@@ -28,7 +32,7 @@ PR: заголовок — по-английски, в повелительно�
 
 ### OpenSpec
 
-Работа ведётся через OpenSpec (`openspec/config.yaml`). Текущие требования — `openspec/specs/<capability>/spec.md`; любое изменение поведения — изменение в `openspec/changes/<change>/` (`proposal.md`, `design.md`, `tasks.md`, дельты спек): `/opsx:propose` → `/opsx:apply` → `/opsx:archive`. Задачи, замеры и прототипы — пункты `tasks.md`, а не отдельные файлы в `.scratch/`.
+Работа ведётся через OpenSpec (`openspec/config.yaml`). Текущие требования — `openspec/specs/<capability>/spec.md`. Для изменения поведения создай изменение командой `openspec new change <change>`, подготовь `proposal.md`, `design.md`, `tasks.md` и дельты спек в `openspec/changes/<change>/`. Выполни задачи по `openspec instructions apply --change <change>`. После проверки и ревью архивируй изменение командой `openspec archive <change>`. Задачи, замеры и прототипы — пункты `tasks.md`, а не отдельные файлы в `.scratch/`.
 
 ### Domain docs
 

@@ -1,5 +1,6 @@
-# Локальные настройки агентов
-.claude/worktrees/
+# Локальные рабочие деревья и настройки агента
+/.worktrees/
+/.claude/
 
 __pycache__/
 .coverage
