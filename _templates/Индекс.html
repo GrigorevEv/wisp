@@ -2,6 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
+<meta name="wisp-tree" content="2">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>База знаний</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%227%22 fill=%22%231e293b%22/%3E%3Cg transform=%22translate(2.5 2.5) scale(1.125)%22 fill=%22none%22 stroke=%22%23fff%22 stroke-width=%222.1%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cpath d=%22M2 4h6a4 4 0 0 1 4 4v13a3 3 0 0 0-3-3H2zM22 4h-6a4 4 0 0 0-4 4v13a3 3 0 0 1 3-3h7z%22/%3E%3C/g%3E%3C/svg%3E">
@@ -424,7 +425,7 @@ pre.wg-code .c { color: var(--muted); }
 #note-menu { max-width: 95vw; max-height: 80vh; overflow: auto; }
 #move-folders button:disabled { color: var(--muted); cursor: default; }
 #move-folders button:disabled::before { content: "✓ "; }
-.ix-list .drop-folder { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ix-list .drop-folder, .ix-tabs .drop-folder { outline: 2px solid var(--accent); outline-offset: -2px; }
 .ix-list details > summary, .ix-folder-result {
   cursor: pointer;
   padding: 4px 10px;
@@ -450,11 +451,7 @@ body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px)
 <body class="ix-app">
 <aside class="ix-side" id="side">
   <div class="ix-side-top">
-    <nav class="ix-tabs" id="tabs" aria-label="Вкладки">
-      <button class="ix-tab on" type="button" data-tab="all">База знаний</button>
-      <button class="ix-tab" type="button" data-tab="work">Работа</button>
-      <button class="ix-tab" type="button" data-tab="lectures">Встречи</button>
-    </nav>
+    <nav class="ix-tabs" id="tabs" aria-label="Вкладки"></nav>
     <button class="ix-btn" id="toggle" type="button" aria-label="Свернуть список" aria-expanded="true">«</button>
   </div>
   <label class="ix-search"><input id="q" type="search" placeholder="Поиск: термин, алиас, текст…" autocomplete="off" spellcheck="false" aria-label="Поиск"><kbd>/</kbd></label>
@@ -480,7 +477,7 @@ body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px)
       <section class="card"><h2>Как пользоваться</h2>
         <ul>
           <li>Слева — заметки по алфавиту. Заметка открывается здесь, справа.</li>
-          <li>Вкладки над списком: <b>База знаний</b> — общие заметки, <b>Работа</b> — практика по рабочим задачам, <b>Встречи</b> — заметки встреч из Spook, от новых к старым. Поиск охватывает все папки, заметки и разделы.</li>
+          <li id="wiki-tree-help">Каталоги в html/ задают вкладки, вложенные каталоги — разделы. Нажмите на раздел, чтобы раскрыть его. Поиск охватывает все вкладки.</li>
           <li>Поиск — поле над списком, клавиши <kbd>/</kbd> или <kbd>Ctrl</kbd> <kbd>K</kbd>. Ищутся все слова сразу, по началу слова; регистр и ё/е не важны. <kbd>Enter</kbd> открывает первую найденную заметку, <kbd>Esc</kbd> очищает поле.</li>
           <li>Кнопка <b>«</b> над списком сворачивает его, <b>»</b> — разворачивает.</li>
         </ul>
@@ -517,7 +514,7 @@ function prepareSearch(p) {
   p._a = p.aliases.map(words);
   p._h = p.heads.map(function (h) { return words(h.t); });
   p._g = [].concat.apply([], p.tags.map(words));
-  p._location = words([parentFolder(p.file), p.section, p.sub].join(" "));
+  p._location = words([p.file, p.section, p.sub].join(" "));
   p._s = words(p.summary);
   var seen = {}; p._x = words(p.text).filter(function (w) { return seen[w] ? false : (seen[w] = 1); });
 }
@@ -570,21 +567,29 @@ function snippet(p, qs) {
 PAGES.sort(cmpTitle);
 var current = "", first = null;
 
-/* ---------- Вкладки: «Работа» — раздел «Работа», «Встречи» — раздел «Встречи» (папка lectures/, заметки из Spook),
-   «База знаний» — все остальные. Во вкладке «Встречи» заметки идут от новых к старым: имя начинается
-   с даты и времени начала «ГГГГ-ММ-ДД ЧЧ-ММ», поэтому обратный порядок имён и есть обратный порядок времени. ---------- */
-var TABS = { all: "База знаний", work: "Работа", lectures: "Встречи" }, tab = "all";
-var TAB_OF_SECTION = { "Работа": "work", "Встречи": "lectures" };
-function tabOf(p) { return (p && TAB_OF_SECTION[p.section]) || "all"; }
+var tabs = folders.filter(function (f) { return !parentFolder(f); }), tab;
+var originalTabs = ["База знаний", "Работа", "Встречи"];
+tabs = originalTabs.filter(function (t) { return tabs.includes(t); })
+  .concat(tabs.filter(function (t) { return !originalTabs.includes(t); }));
+$("tabs").replaceChildren();
+tabs.forEach(function (name) {
+  var button = document.createElement("button");
+  button.type = "button";
+  button.className = "ix-tab";
+  button.dataset.tab = name;
+  button.textContent = name;
+  $("tabs").appendChild(button);
+});
+function tabOf(p) { return p.file.split("/")[0]; }
 function inTab(p) { return tabOf(p) === tab; }
-function cmpInTab(a, b) { return tab === "lectures" ? cmpTitle(b, a) : cmpTitle(a, b); }
+function cmpInTab(a, b) { return tab === "Встречи" ? cmpTitle(b, a) : cmpTitle(a, b); }
 function pageByFile(file) { for (var i = 0; i < PAGES.length; i++) if (PAGES[i].file === file) return PAGES[i]; return null; }
 function pageByUrl(address) {
   if (!address) return null;
   try { return pageByFile(decodeURIComponent(address.split("#")[0])); } catch (e) { return null; }
 }
 function setTab(t) {
-  tab = TABS[t] ? t : "all";
+  tab = tabs.includes(t) ? t : tabs[0] || "";
   [].forEach.call($("tabs").querySelectorAll("[data-tab]"), function (b) {
     var on = b.getAttribute("data-tab") === tab;
     b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
@@ -621,7 +626,7 @@ function treeRows(pages) {
     var items = (notes.get(parent) || []).map(function (p) { return "<li>" + item(p) + "</li>"; });
     return subfolders.concat(items).join("");
   }
-  return rows("");
+  return tab ? rows(tab) : "";
 }
 $("list").addEventListener("toggle", function (ev) {
   if (ev.target.matches("details[data-folder]")) {
@@ -631,7 +636,7 @@ $("list").addEventListener("toggle", function (ev) {
 }, true);
 function renderAll() {
   var ps = PAGES.filter(inTab).sort(cmpInTab);
-  var rows = tab === "all" ? treeRows(ps) : ps.map(function (p) { return "<li>" + item(p) + "</li>"; }).join("");
+  var rows = treeRows(ps);
   $("list").innerHTML = rows || '<li class="ix-empty">Во вкладке пока нет заметок.</li>';
   $("stats").textContent = ps.length + " " + plural(ps.length, "заметка", "заметки", "заметок");
   markCurrent();
@@ -669,27 +674,28 @@ function search() {
 var view = $("view"), shown = "";
 function saveHash() {
   var h = [];
-  if (tab !== "all") h.push("t=" + tab);
+  if (tab) h.push("t=" + encodeURIComponent(tab));
   if (shown) h.push("p=" + encodeURIComponent(shown));
   if ($("q").value) h.push("q=" + encodeURIComponent($("q").value));
   try { history.replaceState(null, "", location.pathname + (h.length ? "#" + h.join("&") : "")); } catch (e) {}
 }
-function showPage(file) {          /* file — как в адресе: имя-файла.html#якорь */
+function showPage(file, preserveTab) {          /* file — как в адресе: имя-файла.html#якорь */
   var pg = pageByUrl(file);
   if (!pg) return;
   shown = file;
+  var changed = current !== pg.file;
   current = pg.file;
   $("delete-note").hidden = false;
-  if (!$("q").value) switchTab(tabOf(pg));
+  if (changed && !preserveTab && !$("q").value) switchTab(tabOf(pg));
   $("home").hidden = true; view.hidden = false;
   document.title = pg.title + " — База знаний";
   markCurrent();
   saveHash();
 }
-function openPage(file) {
+function openPage(file, preserveTab) {
   if (!pageByUrl(file)) return;
   view.contentWindow.location.replace(new URL(file, location.href).href);
-  showPage(file);
+  showPage(file, preserveTab);
 }
 $("list").addEventListener("click", function (ev) {
   var button = ev.target.closest("button[data-folder]");
@@ -697,9 +703,10 @@ $("list").addEventListener("click", function (ev) {
     var folder = button.dataset.folder;
     for (var f = folder; f; f = parentFolder(f)) expanded.add(f);
     $("q").value = "";
-    setTab("all");
+    setTab(folder.split("/")[0]);
     search();
-    $("list").querySelector('details[data-folder="' + CSS.escape(folder) + '"] > summary').focus();
+    var row = $("list").querySelector('details[data-folder="' + CSS.escape(folder) + '"] > summary');
+    (row || $("tabs").querySelector(".on")).focus();
     return;
   }
   var a = ev.target.closest("a[target=view]");
@@ -762,10 +769,10 @@ async function moveNote(page, folder) {
 $("menu-move").addEventListener("click", function () {
   var list = $("move-folders"), currentFolder = parentFolder(noteMenu.dataset.file);
   list.replaceChildren();
-  [""].concat(folders).forEach(function (folder) {
+  folders.forEach(function (folder) {
     var button = document.createElement("button");
     button.type = "button";
-    button.textContent = folder || "Корень базы";
+    button.textContent = folder;
     button.disabled = folder === currentFolder;
     button.addEventListener("click", function () { moveNote(pageByFile(noteMenu.dataset.file), folder); });
     list.appendChild(button);
@@ -786,7 +793,7 @@ function highlightFolder(row) {
 }
 function endDrag() { dragged = null; highlightFolder(null); }
 function dropRow(ev) {
-  return dragged && ev.target.closest("details[data-folder] > summary, button.ix-folder-result");
+  return dragged && ev.target.closest("details[data-folder] > summary, button.ix-folder-result, button[data-tab]");
 }
 [$("list"), $("recent")].forEach(function (list) {
   list.addEventListener("dragstart", function (ev) {
@@ -805,18 +812,21 @@ function acceptFolder(ev) {
   highlightFolder(row);
   if (row) { ev.preventDefault(); ev.dataTransfer.dropEffect = "move"; }
 }
-$("list").addEventListener("dragenter", acceptFolder);
-$("list").addEventListener("dragover", acceptFolder);
-$("list").addEventListener("dragleave", function (ev) {
-  if (highlighted && !highlighted.contains(ev.relatedTarget)) highlightFolder(null);
-});
-$("list").addEventListener("drop", function (ev) {
+function dropNote(ev) {
   var row = dropRow(ev);
   if (row && ev.dataTransfer.getData("application/x-wisp-note") === dragged.file) {
     ev.preventDefault();
-    moveNote(dragged, row.closest("[data-folder]").dataset.folder);
+    moveNote(dragged, row.dataset.tab || row.closest("[data-folder]").dataset.folder);
   }
   endDrag();
+}
+[$("list"), $("tabs")].forEach(function (container) {
+  container.addEventListener("dragenter", acceptFolder);
+  container.addEventListener("dragover", acceptFolder);
+  container.addEventListener("dragleave", function (ev) {
+    if (highlighted && !highlighted.contains(ev.relatedTarget)) highlightFolder(null);
+  });
+  container.addEventListener("drop", dropNote);
 });
 $("menu-rename").addEventListener("click", async function () {
   var page = pageByFile(noteMenu.dataset.file);
@@ -943,7 +953,7 @@ var p0 = pageByUrl(hp.get("p"));
 setTab(hp.get("t") || (p0 ? tabOf(p0) : savedTab));
 if (q0 || hp.get("q")) $("q").value = q0 || hp.get("q");
 search();
-if (p0) openPage(hp.get("p"));
+if (p0) openPage(hp.get("p"), tabs.includes(hp.get("t")));
 if (q0) $("q").focus();  /* пришли из поля поиска на странице заметки */
 document.body.setAttribute("data-ready", "1");
 })();

@@ -2,6 +2,7 @@ import importlib.util
 import os
 import unittest
 from datetime import datetime
+from urllib.parse import quote
 
 from scripts import wiki_html as wiki
 from tests.wiki_case import WikiCase
@@ -54,7 +55,7 @@ class ArchiveTest(WikiCase):
         self.index.write_text(wiki.set_json(self.index.read_text(), "wiki-sections",
                                             [{"t": "Linux", "subs": ["Пакеты"]}]))
         self.archive_cli("new", "RPM.md")
-        page = self.html / "rpm.html"
+        page = self.html / "База знаний/rpm.html"
         self.assertIn('<figure class="dia-todo" data-lang="mermaid">', page.read_text())
         self.archive_cli("index")
         entry, = wiki.get_json(self.index.read_text(), "wiki-index")
@@ -94,7 +95,7 @@ class ArchiveTest(WikiCase):
 - [[План|потом]]
 """)
         self.archive_cli("new", "Памятка.md", "--section", "Входящие")
-        source = (self.html / "pamyatka.html").read_text()
+        source = (self.html / "База знаний/pamyatka.html").read_text()
         self.assertEqual(wiki.description(source), "Перейти в справочник.")
         self.assertIn('<a class="wl" href="tsel.html#первый--второй">справочник</a>', source)
         self.assertIn('<a href="#проверка">сюда</a>', source)
@@ -115,7 +116,7 @@ class ArchiveTest(WikiCase):
                   '---\naliases: ["Раз, два", Три]\ntags: глава\nlevel: 2\nstatus: "понятно"\n'
                   'parent: "[[SCST]]"\nsource: a.c, b.c\nversion: "3.9"\n---\n# Начало\n\nТекст.\n')
         self.archive_cli("new", "SCST/Ядро/Очереди/Глава.md")
-        source = (self.html / "glava.html").read_text()
+        source = (self.html / "База знаний/glava.html").read_text()
         meta = wiki.get_json(source, "wiki-meta")
         self.assertEqual((meta["section"], meta["sub"], meta["order"]), ("SCST", "Ядро › Очереди", 1))
         self.assertEqual((meta["aliases"], meta["tags"]), (["Раз, два", "Три"], ["глава"]))
@@ -124,10 +125,27 @@ class ArchiveTest(WikiCase):
         self.assertIn("<code>a.c</code>, <code>b.c</code>", source)
 
     @needs_markdown
+    def test_batch_import_links_and_reimport_after_moving(self):
+        self.note("План.md", "См. [[Итог]].")
+        self.note("Итог.md", "См. [[План]].")
+        self.archive_cli("new", "План.md", "Итог.md", "--section", "Работа")
+        self.archive_cli("index")
+        self.archive_cli("check")
+        plan = self.html / "Работа/plan.html"
+        moved = self.html / "Проекты/Архив/plan.html"
+        moved.parent.mkdir(parents=True)
+        plan.rename(moved)
+        self.archive_cli("new", "План.md", "Итог.md", "--force")
+        self.assertIn('href="../../%s/itog.html"' % quote("Работа"), moved.read_text())
+        self.assertIn(moved.as_uri(), self.cli("file", "План"))
+        self.archive_cli("index")
+        self.archive_cli("check")
+
+    @needs_markdown
     def test_draft_and_force_preserve_source_and_section(self):
         note = self.note("Обзор.md", "Первая версия.\n")
         self.archive_cli("new", note, "--section", "Входящие")
-        live = self.html / "obzor.html"
+        live = self.html / "База знаний/obzor.html"
         before = live.read_bytes()
         note.write_text("Вторая версия.\n")
         self.assertIn("уже есть", self.archive_cli("new", note, ok=False))
@@ -146,7 +164,7 @@ class ArchiveTest(WikiCase):
         first, second, third = [datetime(2001, 1, day, 12).timestamp() for day in (1, 2, 3)]
         os.utime(note, (first, first))
         self.archive_cli("new", note, "--section", "Входящие")
-        page = self.html / "tema.html"
+        page = self.html / "База знаний/tema.html"
         os.utime(note, (second, second))
         self.archive_cli("index")
         self.assertEqual(wiki.get_json(self.index.read_text(), "wiki-index")[0]["updated"], "2001-01-02")

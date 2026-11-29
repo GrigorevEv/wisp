@@ -96,6 +96,15 @@ class SelectionTest(unittest.TestCase):
 
 
 class SelectionSaveTest(WikiCase):
+    def test_chat_preserves_legacy_files_until_migration(self):
+        self.legacy_tree()
+        page = self.html / "hardware/one.html"
+        before = (page.read_bytes(), self.index.read_bytes())
+        with patch.multiple(wiki, HTML_DIR=self.html, INDEX=self.index):
+            with self.assertRaisesRegex(ValueError, "migrate-tree"):
+                wiki.save_selection(page, lambda document: document.source)
+        self.assertEqual((page.read_bytes(), self.index.read_bytes()), before)
+
     def test_search_undo_concurrent_edit_and_rollback(self):
         page = self.html / "папка" / self.create("Тема", "--folder", "папка").name
         self.cli("index")

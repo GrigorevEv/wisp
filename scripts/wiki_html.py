@@ -10,12 +10,13 @@ html/index.html. Скрипт копирует их и проверяет стр
   create ИМЯ --section S --summary ТЕКСТ --heading ЗАГОЛОВОК ...   новая HTML-страница
   new <путь.md>... [--section S] [--sub S] [--force] [--out ФАЙЛ]   черновик страницы из md
   index [--html-only]                                   данные поиска и дерева → html/index.html
+  migrate-tree                                          перенести прежнюю базу в каталоги вкладок
   sync                                                  общие блоки страниц и разделитель главной страницы из шаблонов
   links [--edited ИМЯ ...]                               ссылки и даты; у перечисленных страниц источник — HTML
   check [--html-only] [--only ИМЯ] [--render] [--screenshot ФАЙЛ]  проверка страниц
   file <имя заметки | путь.md>...                       адрес страницы: file:///…/html/<файл>.html
 
-Имя файла страницы — транслит имени заметки (page_file): «Кворум (quorum)» → html/kvorum-quorum.html.
+Имя файла страницы — транслит имени заметки (page_file): «Кворум (quorum)» → html/База знаний/kvorum-quorum.html.
 Имя заметки хранится в title блока wiki-meta.
 
 При импорте из архива папка lectures/ содержит заметки встреч из Spook: раздел «Встречи» берётся по папке,
@@ -114,6 +115,9 @@ SECTION_OF = {name: key for key, names in SECTIONS.items() for name in names}
 # главной. Имя Заметки начинается с «ГГГГ-ММ-ДД ЧЧ-ММ» (начало Сессии), поэтому вкладка сортируется по имени.
 LECTURES_DIR = "lectures"
 MEETINGS = "Встречи"
+GENERAL = "База знаний"
+MIGRATION_DIR = ".wisp-migrate-tree"
+TREE_FORMAT = '<meta name="wisp-tree" content="2">'
 TRANSCRIPT_RE = re.compile(r"^## Транскрипт[ \t]*$", re.M)  # граница: выше — Выжимка Агента, ниже — Транскрипт Spook
 
 STATUS_CLS = {"черновик": "st-draft", "понятно": "st-ok", "сверено с кодом": "st-verified"}
@@ -229,7 +233,7 @@ def file_from_href(href, directory):
 
 
 def valid_folder_part(part):
-    return (bool(part) and not part.startswith((".", "_")) and "\\" not in part
+    return (bool(part) and not part.startswith((".", "_")) and "/" not in part and "\\" not in part
             and not Path(part).drive and all(ord(c) >= 32 for c in part))
 
 
@@ -242,6 +246,10 @@ def note_folder(parts):
         if folder.is_symlink():
             raise ValueError("Недопустимая папка заметки.")
     return folder
+
+
+def initial_tab(section):
+    return section if section in ("Работа", MEETINGS) else GENERAL
 
 
 def today():
@@ -314,7 +322,8 @@ def vault_contents():
         for name in names:
             path = parent / name
             if (name.endswith(".html") and name != "index.html" and not name.startswith(("_", "."))
-                    and not path.is_symlink() and path.is_file()):
+                    and not path.is_symlink() and path.is_file()
+                    and b'id="wiki-meta"' in path.read_bytes()):
                 files.append(path)
     return sorted(files, key=page_key), sorted(folders)
 
@@ -473,16 +482,15 @@ def section_for(name, path, section=None, sub=None):
 # ---------------------------------------------------------------- md → html
 
 class Converter:
-    def __init__(self, notes, pages=None, directory=None):
+    def __init__(self, pages, directory):
         try:
             from markdown_it import MarkdownIt
         except ModuleNotFoundError as exc:
             if exc.name != "markdown_it":
                 raise
             raise ValueError("для импорта Markdown нужен пакет markdown-it-py") from exc
-        self.notes = notes
-        self.pages = pages or {}
-        self.directory = directory or HTML_DIR
+        self.pages = pages
+        self.directory = directory
         self.links = []
         self.used_ids = set()
         md = MarkdownIt("commonmark", {"breaks": True, "html": True}).enable(["table", "strikethrough"])
@@ -520,9 +528,8 @@ class Converter:
         lab = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc(label, False))
         if not name:
             return '<a href="#%s">%s</a>' % (esc(head_slug(head)), lab)
-        if name in self.notes or name in self.pages:
-            page = self.pages.get(name, HTML_DIR / page_file(name))
-            href = relative_href(page, self.directory) + ("#" + head_slug(head) if head else "")
+        if name in self.pages:
+            href = relative_href(self.pages[name], self.directory) + ("#" + head_slug(head) if head else "")
             return '<a class="wl" href="%s">%s</a>' % (esc(href), lab)
         return '<span class="wl planned" data-target="%s">%s</span>' % (esc(target), lab)
 
@@ -847,8 +854,8 @@ def cmd_create(args):
     name = args.name.strip()
     if not name or not args.summary.strip() or any(not h.strip() for h in args.heading):
         raise SystemExit("укажи имя, первый абзац и заголовки разделов")
-    requested = Path(args.folder or ".")
-    if requested.is_absolute():
+    requested = Path(args.folder if args.folder is not None else initial_tab(args.section))
+    if requested.is_absolute() or not requested.parts:
         raise ValueError("Укажите папку относительно html/.")
     folder = note_folder(requested.parts)
     page = folder / page_file(name)
@@ -883,6 +890,13 @@ def cmd_create(args):
 def cmd_new(args):
     notes = all_notes()
     pages = all_pages()
+    # Цели ссылок известны до записи первой заметки из группы.
+    requested_names = {Path(arg).stem for arg in args.paths}
+    link_pages = pages.copy()
+    for name, path in notes.items():
+        if name not in link_pages:
+            section, _ = section_for(name, path, args.section if name in requested_names else None)
+            link_pages[name] = HTML_DIR / initial_tab(section) / page_file(name)
     order = scst_order()
     HTML_DIR.mkdir(exist_ok=True)
     rc = 0
@@ -896,9 +910,16 @@ def cmd_new(args):
             rc = 1
             continue
         name = path.stem
-        page = pages.get(name, HTML_DIR / page_file(name))
+        existing = pages.get(name)
+        old = get_json(read(existing), "wiki-meta", {}) if existing else {}
+        if not isinstance(old, dict):
+            old = {}
+        section, sub = section_for(name, path, args.section or old.get("section"),
+                                   args.sub if args.sub is not None else (old.get("sub") if old.get("section") else None))
+        page = existing or note_folder([initial_tab(section)]) / page_file(name)
         out = Path(args.out).resolve() if args.out else page
-        if out == INDEX or (out.is_relative_to(VAULT) and out.suffix.lower() == ".md"):
+        if ((out == INDEX or (out == page and page.name == INDEX.name))
+                or (out.is_relative_to(VAULT) and out.suffix.lower() == ".md")):
             raise ValueError("выбери отдельный файл для HTML: %s" % out)
         if out.exists() and out.is_relative_to(HTML_DIR) and out != page and block(read(out), "script", "wiki-meta"):
             raise ValueError("черновик затрёт другую страницу: %s" % out.name)
@@ -907,20 +928,15 @@ def cmd_new(args):
                   "--out ФАЙЛ — черновик в другой файл)" % out.relative_to(PROJECT))
             rc = 1
             continue
-        old = get_json(read(page), "wiki-meta", {}) if page.is_file() and page != INDEX else {}
-        if not isinstance(old, dict):
-            old = {}
         if out == page and page.exists() and old.get("title") != name:
             raise ValueError("файл %s принадлежит другой странице" % page.name)
-        section, sub = section_for(name, path, args.section or old.get("section"),
-                                   args.sub if args.sub is not None else (old.get("sub") if old.get("section") else None))
         if not section:
             print("%s: раздел неизвестен, укажи --section" % name)
             rc = 1
             continue
         text = read(path)
         fm, body = frontmatter(text)
-        conv = Converter(notes, pages, page.parent)
+        conv = Converter(link_pages, page.parent)
         h1, chunks = split_body(body)
         intro_lines = chunks[0][1]
         rest = chunks[1:]
@@ -956,9 +972,13 @@ def cmd_new(args):
                 pm = WL_RE.search(str(par))
                 meta["parent"] = (pm.group(1).split("|")[0] if pm else str(par)).strip()
                 meta["parent_html"] = conv.restore(conv.prep_line(str(par)))
-        page = build_page(meta, esc(h1 or name), sub_html, intro_html, sections, summary, rel, directory=page.parent)
-        write_page(out, page)
-        todo = page.count('class="dia-todo"')
+        content = build_page(meta, esc(h1 or name), sub_html, intro_html, sections, summary, rel, directory=page.parent)
+        if out.is_relative_to(HTML_DIR):
+            note_folder(out.parent.relative_to(HTML_DIR).parts).mkdir(parents=True, exist_ok=True)
+        write_page(out, content)
+        if out == page:
+            pages[name] = page
+        todo = content.count('class="dia-todo"')
         shown = out.relative_to(PROJECT) if out.is_relative_to(PROJECT) else out
         print("создан %s%s" % (shown, " — схем перерисовать: %d" % todo if todo else ""))
     return rc
@@ -971,7 +991,10 @@ def sync_index_navigation(source):
     if not block(source, "script", "wiki-navigation"):
         source = source.replace('<script>\n(function () {\n"use strict";\nfunction $(id)',
                                 '<script id="wiki-navigation">\n(function () {\n"use strict";\nfunction $(id)', 1)
-    source = source.replace("Поиск ищет внутри открытой вкладки.", "Поиск охватывает все папки, заметки и разделы.")
+    help_item = block(template, "li", "wiki-tree-help")
+    if help_item:
+        source = re.sub(r'<li(?: id="wiki-tree-help">|>Вкладки над списком:).*?</li>',
+                        lambda m: help_item[0], source, count=1, flags=re.S)
     for tag, ident, closing in (("style", "wiki-sidebar-css", "</head>"),
                                 ("div", "note-menu", "<main"),
                                 ("script", "wiki-navigation", "</body>"), ("script", "wiki-sidebar", "</body>")):
@@ -1007,11 +1030,11 @@ def cmd_sync(args):
         else:
             t = re.sub(r'(<title>.*?</title>)', lambda m: m.group(1) + "\n" + icon, t, count=1)
         if p != INDEX:
-            t = t.replace('<a class="home" href="index.html">', '<a class="home" href="index.html" target="_top">', 1)
             t = re.sub(r'(<span class="crumbs">)(.*?)(</span>)',
                        lambda m: m.group(1) + re.sub(r"</?a\b[^>]*>", "", m.group(2)) + m.group(3), t, count=1)
             home = relative_href(INDEX, p.parent)
-            t = re.sub(r'(<a class="home" href=")(?:\.\./)*index\.html"', lambda m: m[1] + home + '"', t, count=1)
+            t = re.sub(r'<a class="home" href="(?:\.\./)*index\.html"(?: target="_top")?>',
+                       lambda m: f'<a class="home" href="{home}" target="_top">', t, count=1)
             form = SEARCH_FORM.replace("index.html", home)
             if SEARCH_RE.search(t):
                 t = SEARCH_RE.sub(lambda m: form, t, count=1)
@@ -1209,8 +1232,20 @@ def update_index(source, entries, folders):
     return set_json(set_json(source, "wiki-index", entries), "wiki-folders", folders)
 
 
+def require_tree_format(source):
+    if os.path.lexists(HTML_DIR / MIGRATION_DIR):
+        raise ValueError("Завершите прерванный перенос командой migrate-tree")
+    if not block(source, "script", "wiki-index"):
+        raise ValueError("нет блока wiki-index")
+    if TREE_FORMAT not in source:
+        raise ValueError("Для переноса прежней базы запустите python3 scripts/wiki_html.py migrate-tree")
+
+
 def cmd_index(args):
     paths, folders = vault_contents()
+    for path in paths:
+        if path.parent == HTML_DIR:
+            raise ValueError(f"{path.name}: поместите заметку в каталог вкладки")
     data = [index_entry(path, read(path), args.html_only) for path in paths]
     s = read(INDEX)
     t = update_index(s, data, folders)
@@ -1263,6 +1298,10 @@ def cmd_check(args):
     files = by_file(pages)
     only = "index" if args.only == "index.html" else args.only
     if only and only not in pages and only != "index":
+        if "/" not in only:
+            candidates = [name for name, path in pages.items() if only in (path.name, path.stem)]
+            if len(candidates) == 1:
+                only = candidates[0]
         only = files.get(only, files.get(only + ".html", only))  # можно и имя файла страницы
     notes = {} if args.html_only else all_notes()
 
@@ -1279,6 +1318,8 @@ def cmd_check(args):
         else:
             errors.append("нет страницы заметки «%s» (html/%s)" % (only, page_file(only)))
     index = read(INDEX) if INDEX.exists() else ""
+    if index:
+        require_tree_format(index)
     sections = get_json(index, "wiki-sections", [])
     if not INDEX.exists():
         errors.append("нет html/index.html")
@@ -1316,6 +1357,8 @@ def cmd_check(args):
     for name, p in pages.items():
         s = read(p)
         here = (not only) or only == name
+        if p.parent == HTML_DIR and (here or only == "index"):
+            errors.append(f"{p.name}: поместите заметку в каталог вкладки")
         try:
             meta = page_meta(p, s)
         except ValueError as exc:
@@ -1428,6 +1471,132 @@ def cmd_check(args):
     return 1 if errors else 0
 
 
+def migration_layout(index, paths, folders):
+    entries = get_json(index, "wiki-index")
+    if not isinstance(entries, list) or not all(isinstance(e, dict) and isinstance(e.get("file"), str)
+                                                for e in entries):
+        raise ValueError("Не удалось прочитать прежний индекс заметок.")
+    indexed = {e["file"]: e.get("section") for e in entries}
+    moves, owners = {}, {}
+    directories = {GENERAL, "Работа", MEETINGS} | {f"{GENERAL}/{f}" for f in folders}
+    for path in paths:
+        key = page_key(path)
+        section = indexed[key] if key in indexed else page_meta(path, read(path)).get("section")
+        tab = initial_tab(section)
+        target = HTML_DIR / tab / (key if tab == GENERAL else path.name)
+        if target in owners:
+            raise ValueError(f"{key} и {page_key(owners[target])} → {page_key(target)}")
+        moves[path] = target
+        owners[target] = path
+
+    # Если старый каталог содержит ресурс или служебный файл, он останется на диске.
+    old_dirs = {HTML_DIR / f for f in folders}
+    for folder in old_dirs:
+        if any(child not in moves and child not in old_dirs for child in folder.iterdir()):
+            while folder != HTML_DIR:
+                directories.add(page_key(folder))
+                folder = folder.parent
+    for key in sorted(directories):
+        directory = note_folder(Path(key).parts)
+        if os.path.lexists(directory) and not directory.is_dir():
+            raise ValueError(f"Путь каталога занят: {key}")
+    for path, target in moves.items():
+        if page_key(target) in directories or (os.path.lexists(target) and target not in moves):
+            raise ValueError(f"{page_key(path)} → {page_key(target)}: путь занят")
+    return moves, sorted(directories)
+
+
+def migration_path(key):
+    return note_folder(key.split("/"))
+
+
+def recover_migration(journal):
+    if not os.path.lexists(journal):
+        return
+    owner = journal / "wisp-tree-v2"
+    if journal.is_symlink() or not journal.is_dir():
+        raise ValueError(f"Служебный путь занят: {journal}")
+    if not any(journal.iterdir()):
+        journal.rmdir()
+        return
+    if not owner.is_dir() or owner.is_symlink():
+        raise ValueError(f"Служебный каталог занят: {journal}")
+    pending = journal / "pending.json"
+    if pending.exists() and TREE_FORMAT not in read(INDEX):
+        plan = json.loads(read(pending))
+        originals = [migration_path(key) for key, _ in plan["moves"]]
+        targets = {migration_path(key) for _, key in plan["moves"]}
+        for key in plan["old_dirs"]:
+            migration_path(key).mkdir(parents=True, exist_ok=True)
+        for target in targets.difference(originals):
+            target.unlink(missing_ok=True)
+        for i, original in enumerate(originals):
+            backup = journal / "originals" / str(i)
+            if original.exists() and original.samefile(backup):
+                continue
+            original.unlink(missing_ok=True)
+            os.link(backup, original)
+        for key in reversed(sorted(set(plan["new_dirs"]) - set(plan["old_dirs"]))):
+            directory = migration_path(key)
+            if directory.exists():
+                directory.rmdir()
+    # После удаления журнала операций восстановление больше не требуется.
+    pending.unlink(missing_ok=True)
+    for name in ("drafts", "originals"):
+        if (journal / name).exists():
+            shutil.rmtree(journal / name)
+    (journal / "plan.tmp").unlink(missing_ok=True)
+    owner.rmdir()
+    journal.rmdir()
+
+
+def cmd_migrate_tree(args):
+    journal = HTML_DIR / MIGRATION_DIR
+    recover_migration(journal)
+    index = read(INDEX)
+    if TREE_FORMAT in index:
+        print("База уже использует каталоги вкладок.")
+        return 0
+    paths, old_dirs = vault_contents()
+    moves, new_dirs = migration_layout(index, paths, old_dirs)
+    journal.mkdir(mode=0o700)
+    try:
+        (journal / "wisp-tree-v2").mkdir()
+        drafts = journal / "drafts"
+        drafts.mkdir()
+        originals = journal / "originals"
+        originals.mkdir()
+        entries = []
+        for i, (path, output) in enumerate(moves.items()):
+            source = move_note_links(path.read_bytes().decode("utf-8"), path, output, moves)
+            entries.append(index_entry(output, source))
+            os.link(path, originals / str(i))
+            stage_text(path, drafts / str(i), source, keep_mtime=True)
+        home = sync_index_navigation(move_note_links(index, INDEX, INDEX, moves))
+        home = update_index(home, sorted(entries, key=lambda e: e["file"]), new_dirs)
+        home = home.replace("</head>", TREE_FORMAT + "\n</head>", 1)
+        if TREE_FORMAT not in home:
+            raise ValueError("В главной странице отсутствует </head>")
+        stage_text(INDEX, drafts / "index", home)
+        plan = {"moves": [(page_key(p), page_key(q)) for p, q in moves.items()],
+                "old_dirs": old_dirs, "new_dirs": new_dirs}
+        (journal / "plan.tmp").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        (journal / "plan.tmp").replace(journal / "pending.json")
+        for key in new_dirs:
+            (HTML_DIR / key).mkdir(exist_ok=True)
+        for i, target in enumerate(moves.values()):
+            (drafts / str(i)).replace(target)
+        for obsolete in moves.keys() - set(moves.values()):
+            obsolete.unlink()
+        for key in reversed(sorted(set(old_dirs) - set(new_dirs))):
+            (HTML_DIR / key).rmdir()
+        (drafts / "index").replace(INDEX)
+    finally:
+        recover_migration(journal)
+    print(f"Перенесено заметок: {len(moves)}")
+    return 0
+
+
 class MoveLinks(HTMLParser):
     """Правим адреса в тегах, сохраняя остальной HTML побайтно."""
 
@@ -1458,21 +1627,20 @@ class MoveLinks(HTMLParser):
                     self.edits.append((offset + attr.start(group), offset + attr.end(group), value))
 
 
-def move_note_links(source, path, output, page, target):
+def move_note_links(source, path, output, moves):
     def rebase(href):
         address, suffix = re.match(r"([^?#]*)(.*)", href, re.S).groups()
         if not address or address.startswith("//") or re.match(r"^[a-z][a-z0-9+.-]*:", address, re.I):
             return href
         if address.startswith("/"):
-            if posixpath.normpath(unquote(address)) == "/" + page_key(page):
-                return "/" + quote(page_key(target)) + suffix
-            return href
+            absolute = HTML_DIR / posixpath.normpath(unquote(address)).lstrip("/")
+            target = moves.get(absolute, absolute)
+            return "/" + quote(page_key(target)) + suffix if target != absolute else href
         absolute = Path(os.path.normpath(path.parent / unquote(address)))
-        if absolute == page:
-            absolute = target
-        elif output == path:
+        target = moves.get(absolute, absolute)
+        if output.parent == path.parent and target == absolute:
             return href
-        new = relative_href(absolute, output.parent)
+        new = relative_href(target, output.parent)
         return new + ("/" if address.endswith("/") else "") + suffix
 
     edits = MoveLinks(source, rebase).edits
@@ -1531,6 +1699,7 @@ def revise_note_links(source, meta, path, page, target, old_title, title):
 def change_note(page, title=None, *, folder=None):
     """Переместить, переименовать или удалить заметку вместе с её связями и поисковым индексом."""
     index = read(INDEX)
+    require_tree_format(index)
     entries = get_json(index, "wiki-index")
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise ValueError("Не удалось прочитать индекс заметок.")
@@ -1539,7 +1708,7 @@ def change_note(page, title=None, *, folder=None):
         raise ValueError("Индекс заметок устарел.")
     target = page.with_name(page_file(title)) if title else None
     if folder is not None:
-        directory = note_folder(folder.split("/") if folder else [])
+        directory = note_folder(folder.split("/"))
         if not directory.is_dir():
             raise FileNotFoundError()
         target = directory / page.name
@@ -1566,10 +1735,14 @@ def change_note(page, title=None, *, folder=None):
         if folder is None:
             revised = revise_note_links(source, meta, path, page, target, old_title, title)
         else:
-            revised = move_note_links(source, path, output, page, target)
+            revised = move_note_links(source, path, output, {page: target})
         entries.append(index_entry(output, revised))
         if revised != source or path != output:
             updates[output] = revised
+    if folder is None:
+        index = revise_note_links(index, {}, INDEX, page, target, old_title, title)
+    else:
+        index = move_note_links(index, INDEX, INDEX, {page: target})
     updates[INDEX] = update_index(index, sorted(entries, key=lambda e: e["file"]), folders)
 
     publish(updates, original=page, destination=target, keep_others=True, preserve_move=folder is not None)
@@ -1610,6 +1783,8 @@ def publish(updates, *, original=None, destination=None, keep_others=False, pres
 
 def save_selection(page, transform):
     with wiki_write_lock():
+        index = INDEX.read_bytes().decode()
+        require_tree_format(index)
         key = page_key(page)
         if page.name == INDEX.name or page.is_symlink() or note_folder(key.split("/")[:-1]) != page.parent:
             raise ValueError("Недопустимый путь заметки.")
@@ -1629,7 +1804,6 @@ def save_selection(page, transform):
             summary = html.unescape(re.sub("<[^>]+>", "", intro[1])).strip()
             revised = re.sub(r'(<meta name="description" content=")[^"]*(">)',
                              lambda m: m[1]+esc(summary)+m[2], revised, count=1)
-        index = INDEX.read_bytes().decode()
         entries = get_json(index, "wiki-index")
         if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
             raise ValueError("Не удалось прочитать индекс заметок.")
@@ -1649,9 +1823,10 @@ class WikiHandler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
-    def note_path(self, url_path):
+    def served_path(self, url_path, *, images=False):
         *folders, filename = unquote(url_path).split("/")
-        if not re.fullmatch(r"[a-z0-9-]+\.html", filename):
+        image = images and valid_folder_part(filename) and self.guess_type(filename).startswith("image/")
+        if not image and not re.fullmatch(r"[a-z0-9-]+\.html", filename):
             return None
         try:
             path = note_folder(folders) / filename
@@ -1666,13 +1841,15 @@ class WikiHandler(SimpleHTTPRequestHandler):
         if url_path == "wisp-selection.js":
             return self.representation(Path(__file__).with_name("selection.js").read_bytes(),
                                        "text/javascript; charset=utf-8")
-        page = self.note_path(url_path or "index.html")
+        page = self.served_path(url_path or "index.html", images=True)
         if page is None:
             self.send_error(404)
             return None
+        if page.suffix != ".html":
+            return super().send_head()
         if page == INDEX:
             source = page.read_bytes()
-            if b'm.wiki === "entry"' not in source:
+            if TREE_FORMAT.encode() in source and b'm.wiki === "entry"' not in source:
                 # Старой главной нужен обработчик обновления поиска уже при первом открытии.
                 text = source.decode()
                 old = block(text, "script", "wiki-navigation")
@@ -1701,7 +1878,7 @@ class WikiHandler(SimpleHTTPRequestHandler):
         if self.headers.get("Host") != host or self.headers.get("Origin") != "http://" + host:
             self.send_error(403)
             return
-        page = self.note_path(self.path[len(prefix):]) if self.path.startswith(prefix) else None
+        page = self.served_path(self.path[len(prefix):]) if self.path.startswith(prefix) else None
         if page is None or page.name == INDEX.name:
             self.send_error(404)
             return
@@ -1791,6 +1968,9 @@ class WikiHandler(SimpleHTTPRequestHandler):
             return
         try:
             with wiki_write_lock():
+                page = self.requested_note()
+                if page is None:
+                    return
                 change_note(page)
         except FileNotFoundError:
             self.send_error(404)
@@ -1827,9 +2007,9 @@ def cmd_file(args):
     pages = all_pages()
     for arg in args.names:
         name = Path(arg).stem if arg.endswith(".md") else arg
-        page = pages.get(name, HTML_DIR / page_file(name))
+        page = pages.get(name, HTML_DIR / GENERAL / page_file(name))
         if not page.exists():
-            print("нет страницы: %s (html/%s)" % (name, page.name), file=sys.stderr)
+            print("нет страницы: %s (html/%s)" % (name, page_key(page)), file=sys.stderr)
             rc = 1
         print(page.as_uri())
     return rc
@@ -1858,6 +2038,7 @@ def main():
     a.add_argument("--sub")
     a.add_argument("--force", action="store_true")
     a.add_argument("--out", help="записать черновик в этот файл, а не в html/ (для точечного переноса правок)")
+    sp.add_parser("migrate-tree", help="перенести прежнюю базу в каталоги вкладок")
     a = sp.add_parser("index", help="данные поиска и дерева → html/index.html")
     a.add_argument("--html-only", action="store_true", help="брать даты из HTML-страниц")
     sp.add_parser("sync", help="обновить общие блоки страниц и разделитель главной страницы из шаблонов")
@@ -1885,11 +2066,13 @@ def main():
     if args.cmd == "check" and args.screenshot:
         if not args.only or args.screenshot.suffix.lower() != ".png" or args.height < 1:
             ap.error("для снимка укажи --only ИМЯ, файл .png и положительную высоту")
-    fn = {"serve": cmd_serve, "create": cmd_create, "new": cmd_new, "index": cmd_index, "sync": cmd_sync, "links": cmd_links, "check": cmd_check,
-          "file": cmd_file}[args.cmd]
+    fn = {"serve": cmd_serve, "create": cmd_create, "new": cmd_new, "index": cmd_index, "sync": cmd_sync,
+          "links": cmd_links, "check": cmd_check, "file": cmd_file, "migrate-tree": cmd_migrate_tree}[args.cmd]
     try:
-        if args.cmd in ("create", "new", "links", "sync", "index"):
+        if args.cmd in ("create", "new", "links", "sync", "index", "migrate-tree"):
             with wiki_write_lock():
+                if args.cmd != "migrate-tree":
+                    require_tree_format(read(INDEX))
                 return fn(args)
         return fn(args)
     except (ValueError, OSError) as exc:

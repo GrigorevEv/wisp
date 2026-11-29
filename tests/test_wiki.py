@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import subprocess
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -10,6 +12,109 @@ from tests.wiki_case import WikiCase
 
 
 class WikiTest(WikiCase):
+    def snapshot(self):
+        return {p.relative_to(self.html): (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None
+                for p in self.html.rglob("*")}
+
+    def test_migration_layout(self):
+        layout = self.legacy_tree()
+        with patch.multiple(wiki, HTML_DIR=self.html, INDEX=self.index):
+            moves, folders = wiki.migration_layout(self.index.read_text(), *wiki.vault_contents())
+        expected = {key: "База знаний/" + key for key in layout}
+        expected.update({"hardware/work.html": "Работа/work.html", "meet.html": "Встречи/meet.html",
+                         "Работа/plan.html": "Работа/plan.html"})
+        self.assertEqual({p.relative_to(self.html).as_posix(): q.relative_to(self.html).as_posix()
+                          for p, q in moves.items()}, expected)
+        self.assertEqual(set(folders), {"База знаний", "Работа", "Встречи", "База знаний/Работа",
+                                        "База знаний/hardware", "База знаний/hardware/empty",
+                                        "База знаний/hardware/empty/deep"})
+
+    def test_migration_layout_rejects_occupied_destinations_before_writing(self):
+        self.legacy_tree()
+        dest = self.html / "Работа/work.html"
+        for source in ("Посторонний файл", (self.html / "Работа/plan.html").read_text()):
+            dest.write_text(source)
+            before = self.snapshot()
+            with patch.multiple(wiki, HTML_DIR=self.html, INDEX=self.index):
+                with self.assertRaises(ValueError) as failure:
+                    wiki.migration_layout(self.index.read_text(), *wiki.vault_contents())
+            self.assertIn("hardware/work.html", str(failure.exception))
+            self.assertIn("Работа/work.html", str(failure.exception))
+            self.assertEqual(before, self.snapshot())
+
+    def test_rebase_links_across_the_migration(self):
+        self.legacy_tree()
+        one, work = self.html / "hardware/one.html", self.html / "hardware/work.html"
+        with patch.multiple(wiki, HTML_DIR=self.html, INDEX=self.index):
+            moves, _ = wiki.migration_layout(self.index.read_text(), *wiki.vault_contents())
+            for page, other in ((one, work), (work, one)):
+                link = other.name + "?x=1&amp;y=2#пример"
+                extra = f'<a href="{link}">Другая</a><img src="../cover.png">'
+                source = page.read_text().replace("</h1>", "</h1>" + extra)
+                source = wiki.set_json(source, "wiki-tips", {"Другая": other.name + "#пример"})
+                revised = wiki.move_note_links(source, page, moves[page], moves)
+                href = wiki.relative_href(moves[other], moves[page].parent)
+                self.assertIn(f'href="{href}?x=1&amp;y=2#пример">Другая</a>', revised)
+                self.assertEqual(wiki.get_json(revised, "wiki-tips"), {"Другая": href + "#пример"})
+                home = wiki.relative_href(self.index, moves[page].parent)
+                for attr in ("action", "href"):
+                    self.assertIn(f'{attr}="{home}"', revised)
+                image = wiki.relative_href(self.html / "cover.png", moves[page].parent)
+                self.assertIn(f'<img src="{image}">', revised)
+                self.assertEqual(wiki.get_json(source, "wiki-meta"), wiki.get_json(revised, "wiki-meta"))
+            personal = '<a href="hardware/one.html#пример">Моя ссылка</a>'
+            self.assertEqual(wiki.move_note_links(personal, self.index, self.index, moves),
+                             f'<a href="{wiki.relative_href(moves[one], self.html)}#пример">Моя ссылка</a>')
+
+    def test_migration_rolls_back_a_failed_publication(self):
+        self.legacy_tree()
+        before = self.snapshot()
+        replace = Path.replace
+
+        def fail_at_index(path, target):
+            if target == self.index:
+                raise OSError("Сбой записи главной")
+            return replace(path, target)
+
+        with patch.multiple(wiki, HTML_DIR=self.html, INDEX=self.index), patch.object(Path, "replace", fail_at_index):
+            with self.assertRaisesRegex(OSError, "Сбой записи"):
+                wiki.cmd_migrate_tree(None)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_migration_recovers_after_process_exit_and_is_idempotent(self):
+        layout = self.legacy_tree()
+        timestamps = {Path(key).stem: (self.html / key).stat().st_mtime_ns for key in layout}
+        script = """
+import os, sys
+from pathlib import Path
+from scripts import wiki_html as w
+replace = Path.replace
+def interrupt(path, dest):
+    result = replace(path, dest)
+    if dest == w.HTML_DIR / "Работа/work.html":
+        os._exit(79)
+    return result
+Path.replace = interrupt
+sys.argv = ["wiki_html.py", "migrate-tree"]
+w.main()
+"""
+        interrupted = subprocess.run([sys.executable, "-c", script], cwd=self.root, capture_output=True)
+        self.assertEqual(interrupted.returncode, 79, interrupted.stderr)
+        self.cli("migrate-tree")
+        self.cli("check", "--html-only")
+        entries = wiki.get_json(self.index.read_text(), "wiki-index")
+        self.assertEqual(len(entries), len(layout))
+        for entry in entries:
+            page = self.html / entry["file"]
+            self.assertEqual(page.stat().st_mtime_ns, timestamps[entry["title"]])
+            self.assertEqual(entry["updated"], "2001-01-01")
+        self.assertFalse((self.html / "hardware").exists())
+        self.create("Потом", "--folder", "Своя")
+        self.cli("index")
+        before = self.snapshot()
+        self.cli("migrate-tree")
+        self.assertEqual(self.snapshot(), before)
+
     def linked_notes(self):
         target = self.create("Цель")
         ref = self.create("Ссылка")
@@ -24,7 +129,7 @@ class WikiTest(WikiCase):
     def test_delete_and_recreate_linked_note(self):
         target, ref = self.linked_notes()
         with self.server() as base:
-            self.assertEqual(self.request(base, "DELETE", target.name)[0], 204)
+            self.assertEqual(self.request(base, "DELETE", target)[0], 204)
         self.assertFalse(target.exists())
         self.assertIn('data-target="Цель#пример"><span><em>подпись</em></span></span>', ref.read_text())
         self.assertEqual(wiki.get_json(ref.read_text(), "wiki-tips"), {})
@@ -39,20 +144,20 @@ class WikiTest(WikiCase):
     def test_rename_collision_and_concurrent_index(self):
         target, ref = self.linked_notes()
         with self.server() as base:
-            self.assertEqual(self.request(base, "PATCH", target.name, "Ссылка")[0], 409)
+            self.assertEqual(self.request(base, "PATCH", target, "Ссылка")[0], 409)
             with ThreadPoolExecutor() as pool:
                 rebuild = pool.submit(self.cli, "index")
-                status, body = self.request(base, "PATCH", target.name, "Готово")
+                status, body = self.request(base, "PATCH", target, "Готово")
                 rebuild.result()
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["file"], "gotovo.html")
+        self.assertEqual(json.loads(body)["file"], "База знаний/gotovo.html")
         self.assertFalse(target.exists())
         self.assertIn('href="gotovo.html#пример"><span><em>подпись</em></span></a>', ref.read_text())
         self.assertIn("gotovo.html", wiki.get_json(ref.read_text(), "wiki-tips").values())
         self.cli("links")
         self.cli("check")
         with self.server() as base:
-            self.assertEqual(self.request(base, "DELETE", "gotovo.html")[0], 204)
+            self.assertEqual(self.request(base, "DELETE", ref.with_name("gotovo.html"))[0], 204)
         self.create("Готово")
         self.cli("links", "--edited", "Готово")
         self.assertEqual(wiki.get_json(ref.read_text(), "wiki-tips"), {"Готово": "gotovo.html"})
@@ -120,7 +225,7 @@ class WikiTest(WikiCase):
             "| Поле | Значение |\n|---|---|\n| Этап | Один |\n\n"
             "```text\n[[как в исходнике]]\n```\n")
         self.cli("--markdown-root", str(notes), "new", "lectures/Встреча.md")
-        source = (self.html / "vstrecha.html").read_text()
+        source = (self.html / "Встречи/vstrecha.html").read_text()
         meta = wiki.get_json(source, "wiki-meta")
         self.assertEqual((meta["section"], meta["aliases"]), ("Встречи", ["Созвон"]))
         self.assertIn('href="https://example.org">https://example.org</a>.', source)
