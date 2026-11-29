@@ -446,6 +446,8 @@ body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px)
   font: inherit; font-size: 13px; color: var(--text); background: var(--surface);
   border: 1px solid var(--border); border-radius: 4px;
 }
+</style>
+<style id="wiki-panels-css">
 .ix-divider { position: absolute; z-index: 1; inset-block: 0; right: -6px; width: 12px; cursor: col-resize; touch-action: none; }
 .ix-divider::before { content: ""; position: absolute; inset: 0 5px; }
 .ix-divider::after { content: ""; position: absolute; top: 50%; left: 4px; width: 4px; height: 28px; transform: translateY(-50%); border-radius: 2px; background: var(--node-stroke); }
@@ -453,6 +455,55 @@ body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px)
 .ix-divider:hover::before, .ix-divider:focus-visible::before, .ix-resizing .ix-divider::before { border-left: 2px solid var(--accent); }
 .ix-resizing { cursor: col-resize; user-select: none; }
 .ix-resizing .ix-view iframe { pointer-events: none; }
+
+body.ix-app.docked {
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--agent-width);
+}
+body.dock-note { margin-right: var(--agent-width); }
+#agent {
+  position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column;
+  color: var(--text); background: var(--surface-2); border-left: 1px solid var(--border);
+}
+.dock-note #agent { position: fixed; inset: 0 0 0 auto; width: var(--agent-width); z-index: 6; }
+#agent > .ix-divider { right: auto; left: -6px; }
+#agent header { display: flex; align-items: center; gap: 10px; padding: 10px 8px; font-weight: 600; }
+#agent-toggle { flex: none; }
+#agent-content { flex: 1; min-height: 0; padding: 0 14px 16px; overflow: auto; }
+#agent-empty { color: var(--muted); font-size: 14px; }
+#agent-content [hidden] { display: none; }
+.agent-collapsed #agent > :not(header), .agent-collapsed #agent header span { display: none; }
+#wisp-chat { display: flex; flex-direction: column; height: 100%; font: 14px/1.5 var(--sans); }
+#wisp-chat [role=log] { flex: 1; min-height: 0; overflow-y: auto; }
+#wisp-chat :is(output,[role=log]) { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+#wisp-chat [role=log] > div, #wisp-chat output:not(:empty) { margin-bottom: 10px; }
+#wisp-chat input { width: 100%; padding: 8px; color: inherit; font: inherit; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 6px; }
+#wisp-chat button { align-self: start; margin-top: 6px; padding: 4px 8px; color: var(--text); font: inherit;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 4px; cursor: pointer; }
+.dock-narrow .ix-divider { display: none; }
+.dock-narrow.ix-app .ix-view { position: absolute; inset: 0; }
+.dock-narrow #side, .dock-narrow #agent {
+  position: fixed; inset: 0; width: 100%; z-index: 8; border: 0;
+}
+.dock-narrow #side .ix-side-top { padding-left: 12px; }
+.dock-narrow.collapsed #side, .dock-narrow.agent-collapsed #agent {
+  inset: 6px auto auto 4px; width: auto; background: transparent;
+}
+.dock-narrow.agent-collapsed #agent { inset: 6px 4px auto auto; }
+.dock-narrow.collapsed #side .ix-side-top, .dock-narrow.agent-collapsed #agent header { padding: 0; }
+.dock-narrow.collapsed #toggle, .dock-narrow.agent-collapsed #agent-toggle {
+  background: var(--surface); border-color: var(--border);
+}
+.dock-narrow:not(.collapsed) #agent, .dock-narrow:not(.agent-collapsed) #side { visibility: hidden; }
+.dock-narrow.dock-note { margin-right: 0; }
+.dock-narrow.dock-note:is(:not(.agent-collapsed), :not(.collapsed)) { overflow: hidden; }
+.dock-note > #toggle, #wisp-note-list { display: none; }
+.dock-narrow.dock-note.collapsed.agent-collapsed > #toggle {
+  display: block; position: fixed; z-index: 8; top: 6px; left: 4px;
+}
+.dock-narrow.dock-note:not(.collapsed) #wisp-note-list {
+  display: block; position: fixed; z-index: 8; inset: 0; border: 0; width: 100%; height: 100%;
+}
 </style>
 </head>
 <body class="ix-app">
@@ -506,6 +557,188 @@ body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px)
   </div>
 </main>
 
+<script id="wiki-sidebar">
+(() => {
+  "use strict";
+  const body = document.body;
+  const side = document.querySelector("body.ix-app > #side");
+  const online = location.protocol !== "file:";
+  const panels = [];
+  const rail = 46, minimum = 240, reading = 320;
+  // Обе панели минимальной ширины и место для текста.
+  const small = matchMedia("(max-width: 799px)");
+  const narrow = () => online && small.matches;
+  const listOwner = window.frameElement?.id === "wisp-note-list" ? parent.wispPanels : null;
+  let area = listOwner ? "side" : "note";
+  let connection = null;
+  let agent, wasOpen = false;
+  function stored(key) {
+    try { return localStorage.getItem(key); } catch { return null; }
+  }
+  function save(key, value) {
+    try { localStorage.setItem(key,value); } catch {}
+  }
+  function isOpen(p) { return narrow() ? area === p.id : !p.collapsed; }
+  function maxWidth(p) {
+    const other = panels.find(other => other !== p);
+    const viewport = document.documentElement.clientWidth;
+    const reserved = online ? reading : Math.min(reading, Math.floor(viewport / 3));
+    return viewport - reserved - (other ? (isOpen(other) ? other.width : rail) : 0);
+  }
+  function setWidth(p, requested, max) {
+    const min = Math.min(minimum, Math.floor(document.documentElement.clientWidth / 2));
+    p.width = Math.max(min, Math.min(max, Math.round(requested)));
+    p.divider.setAttribute("aria-valuemin", min);
+    p.divider.setAttribute("aria-valuemax", Math.max(min, max));
+    p.divider.setAttribute("aria-valuenow", p.width);
+    p.divider.setAttribute("aria-valuetext", p.width + " пикс.");
+    body.style.setProperty(p.variable, (isOpen(p) ? p.width : rail) + "px");
+  }
+  function layout() {
+    body.classList.toggle("dock-narrow", narrow());
+    body.classList.toggle("collapsed", side ? !isOpen(panels[0]) : area !== "side");
+    // Сначала резервируем минимум для соседа, затем восстанавливаем предпочтения.
+    for (const p of panels) p.width = minimum;
+    for (const p of panels) setWidth(p,p.preferred,maxWidth(p));
+    for (const p of panels) {
+      const open = isOpen(p);
+      if (!narrow()) p.divider.setAttribute("aria-valuemax", maxWidth(p));
+      p.toggle.setAttribute("aria-expanded", String(open));
+      p.toggle.setAttribute("aria-label", (open ? "Свернуть " : "Показать ") + p.label);
+      const pointsLeft = p.id === "side" ? open : !open;
+      p.toggle.textContent = pointsLeft ? "«" : "»";
+    }
+    if (agent) body.classList.toggle("agent-collapsed", !isOpen(agent));
+    const view = document.querySelector(".ix-view");
+    if (view) view.inert = narrow() && area !== "note";
+    if (!side) {
+      for (const el of document.querySelectorAll("body > .wrap, body > .top")) el.inert = narrow() && area !== "note";
+      document.getElementById("toggle").setAttribute("aria-expanded", String(area === "side"));
+    }
+    if (agent) {
+      const open = isOpen(agent);
+      if (open && !wasOpen) connection?.reveal();
+      wasOpen = open;
+    }
+  }
+  function togglePanel(p, open) {
+    if (listOwner && !open) {
+      listOwner.read();
+      return;
+    }
+    if (narrow()) area = open ? p.id : "note";
+    else {
+      p.collapsed = !open;
+      save(p.key, open ? "open" : "collapsed");
+    }
+    layout();
+  }
+  function addPanel(el, toggle, label, variable, initial, direction) {
+    const id = el.id, key = "wiki-" + id;
+    const divider = document.createElement("div");
+    divider.className = "ix-divider";
+    divider.tabIndex = 0;
+    divider.setAttribute("role","separator");
+    divider.setAttribute("aria-orientation","vertical");
+    divider.setAttribute("aria-controls",id);
+    divider.setAttribute("aria-label","Ширина " + (id === "side" ? "списка заметок" : "панели агента"));
+    divider.title = "Потяните границу или используйте стрелки ← и →";
+    el.append(divider);
+    toggle.setAttribute("aria-controls",id);
+    const saved = Number(stored(key + "-width"));
+    const p = {id, key, variable, toggle, divider, label, collapsed:stored(key) === "collapsed",
+      preferred:Number.isFinite(saved) && saved > 0 ? saved : initial};
+    panels.push(p);
+    toggle.onclick = () => togglePanel(p,!isOpen(p));
+    let drag = null;
+    function commit(start, requested) {
+      setWidth(p,requested,maxWidth(p));
+      if (p.width !== start) {
+        p.preferred = p.width;
+        save(key + "-width",p.width);
+      }
+      layout();
+    }
+    divider.onpointerdown = ev => {
+      if (drag || !ev.isPrimary || ev.button !== 0) return;
+      drag = {id:ev.pointerId, x:ev.clientX, width:p.width};
+      divider.setPointerCapture(ev.pointerId);
+      body.classList.add("ix-resizing");
+      divider.focus({preventScroll:true});
+      ev.preventDefault();
+    };
+    divider.onpointermove = ev => {
+      if (drag?.id === ev.pointerId) setWidth(p,drag.width + direction * (ev.clientX - drag.x),maxWidth(p));
+    };
+    function finish(ev) {
+      if (!drag || (ev.pointerId != null && ev.pointerId !== drag.id)) return;
+      const {id, width, x} = drag;
+      drag = null;
+      if (divider.hasPointerCapture(id)) divider.releasePointerCapture(id);
+      body.classList.remove("ix-resizing");
+      if (ev.type === "pointerup") commit(width,width + direction * (ev.clientX - x));
+      else layout();
+    }
+    divider.onpointerup = divider.onpointercancel = divider.onlostpointercapture = finish;
+    window.addEventListener("blur",finish);
+    divider.onkeydown = ev => {
+      if (!["ArrowLeft","ArrowRight"].includes(ev.key)) return;
+      ev.preventDefault();
+      commit(p.width,p.width + direction * (ev.key === "ArrowRight" ? 16 : -16));
+    };
+    return p;
+  }
+  if (side) addPanel(side,document.getElementById("toggle"),"список","--sidebar-width",320,1);
+  if (online) {
+    body.classList.add(side ? "docked" : "dock-note");
+    const el = document.createElement("aside");
+    el.id = "agent";
+    el.setAttribute("aria-label","Агент");
+    el.innerHTML = '<header><button type="button" class="ix-btn" id="agent-toggle"></button><span>Агент</span></header>' +
+      '<div id="agent-content"><p id="agent-empty">Выделите текст в заметке</p></div>';
+    body.append(el);
+    agent = addPanel(el,el.querySelector("button"),"панель агента","--agent-width",320,-1);
+  }
+  if (!side) {
+    // Отдельная заметка открывает тот же список по требованию. Её DOM и прокрутка сохраняются.
+    const button = document.createElement("button");
+    button.id = "toggle";
+    button.className = "ix-btn";
+    button.textContent = "»";
+    button.setAttribute("aria-label","Показать список");
+    button.setAttribute("aria-controls","wisp-note-list");
+    body.append(button);
+    button.onclick = () => {
+      if (!document.getElementById("wisp-note-list")) {
+        const list = document.createElement("iframe");
+        list.id = "wisp-note-list";
+        list.title = "Список заметок";
+        list.src = "/#" + new URLSearchParams({t:decodeURIComponent(location.pathname.split("/")[1])});
+        body.append(list);
+      }
+      area = "side";
+      layout();
+    };
+  }
+  window.wispPanels = {
+    get open() { return agent && isOpen(agent); },
+    showList() { togglePanel(panels[0],true); },
+    read() {
+      if (narrow()) {
+        const fromList = !side && area === "side";
+        area = "note";
+        layout();
+        if (fromList) document.getElementById("toggle").focus({preventScroll:true});
+      }
+    },
+    connect(next) { connection?.detach(); connection = next; },
+    disconnect() { connection?.detach(); connection = null; }
+  };
+  small.addEventListener("change",() => { area = listOwner ? "side" : "note"; layout(); });
+  window.addEventListener("resize",layout);
+  layout();
+})();
+</script>
 <script id="wiki-navigation">
 (function () {
 "use strict";
@@ -754,7 +987,16 @@ function showPage(file, preserveTab) {          /* file — как в адрес
   saveHash();
 }
 function openPage(file, preserveTab) {
-  if (!pageByUrl(file)) return;
+  const page = pageByUrl(file);
+  if (!page) return;
+  if (window.frameElement?.id === "wisp-note-list") {
+    window.parent.wispPanels.read();
+    const next = new URL(file,location.href);
+    if (next.href !== window.parent.location.href) window.parent.location.assign(next.href);
+    return;
+  }
+  if (current !== page.file) window.wispPanels?.disconnect();
+  window.wispPanels?.read();
   view.contentWindow.location.replace(new URL(file, location.href).href);
   showPage(file, preserveTab);
 }
@@ -1094,15 +1336,11 @@ window.addEventListener("message", function (ev) {
 });
 
 /* ---------- Свернуть / развернуть список ---------- */
-function setCollapsed(c) {
-  document.body.classList.toggle("collapsed", c);
-  $("toggle").textContent = c ? "»" : "«";
-  $("toggle").setAttribute("aria-label", c ? "Показать список" : "Свернуть список");
-  $("toggle").setAttribute("aria-expanded", String(!c));
-  try { localStorage.setItem("wiki-side", c ? "collapsed" : "open"); } catch (e) {}
+function focusSearch() {
+  window.wispPanels.showList();
+  $("q").focus();
+  $("q").select();
 }
-$("toggle").addEventListener("click", function () { setCollapsed(!document.body.classList.contains("collapsed")); });
-function focusSearch() { setCollapsed(false); $("q").focus(); $("q").select(); }
 
 /* ---------- Клавиши ---------- */
 var timer = null;
@@ -1122,9 +1360,6 @@ $("recent").innerHTML = recent.map(function (p) { return '<li><span class="d">' 
 $("home-stats").textContent = PAGES.length + " " + plural(PAGES.length, "заметка", "заметки", "заметок") + ". Выберите заметку в списке слева или найдите её поиском.";
 
 /* ---------- Старт ---------- */
-var saved = null;
-try { saved = localStorage.getItem("wiki-side"); } catch (e) {}
-setCollapsed(saved === "collapsed");
 var hp = new URLSearchParams(location.hash.slice(1)), q0 = new URLSearchParams(location.search).get("q");
 var savedTab = null;
 try { savedTab = localStorage.getItem("wiki-tab"); } catch (e) {}
@@ -1141,78 +1376,6 @@ if (q0) $("q").focus();  /* пришли из поля поиска на стр�
 document.body.setAttribute("data-ready", "1");
 })();
 </script>
-<script id="wiki-sidebar">
-(function () {
-  "use strict";
-  const side = document.getElementById("side");
-  if (!side) return;
-  side.insertAdjacentHTML("beforeend",
-    '<div class="ix-divider" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="side"' +
-    ' aria-label="Ширина списка заметок" title="Потяните границу или используйте стрелки ← и →"></div>');
-  const divider = side.lastElementChild;
-  let preferredWidth = 320;
-  try {
-    const saved = Number(localStorage.getItem("wiki-side-width"));
-    if (Number.isFinite(saved) && saved > 0) preferredWidth = saved;
-  } catch (e) {}
 
-  function showWidth(requested) {
-    const viewport = document.documentElement.clientWidth;
-    const min = Math.min(240, Math.floor(viewport / 2));
-    const max = viewport - Math.min(320, Math.floor(viewport / 3));
-    const width = Math.max(min, Math.min(max, Math.round(requested)));
-    document.body.style.setProperty("--sidebar-width", width + "px");
-    divider.setAttribute("aria-valuemin", min);
-    divider.setAttribute("aria-valuemax", max);
-    divider.setAttribute("aria-valuenow", width);
-    divider.setAttribute("aria-valuetext", width + " пикс.");
-    return width;
-  }
-
-  function commitWidth(start, requested) {
-    const width = showWidth(requested);
-    if (width === start) return;
-    preferredWidth = width;
-    try { localStorage.setItem("wiki-side-width", width); } catch (e) {}
-  }
-
-  let drag = null;
-  divider.addEventListener("pointerdown", function (ev) {
-    if (drag || !ev.isPrimary || ev.button !== 0) return;
-    divider.setPointerCapture(ev.pointerId);
-    drag = { id: ev.pointerId, x: ev.clientX, width: side.offsetWidth };
-    document.body.classList.add("ix-resizing");
-    divider.focus({ preventScroll: true });
-    ev.preventDefault();
-  });
-  divider.addEventListener("pointermove", function (ev) {
-    if (drag && drag.id === ev.pointerId) showWidth(drag.width + ev.clientX - drag.x);
-  });
-  function cancelDrag() {
-    if (!drag) return;
-    if (divider.hasPointerCapture(drag.id)) divider.releasePointerCapture(drag.id);
-    drag = null;
-    document.body.classList.remove("ix-resizing");
-    showWidth(preferredWidth);
-  }
-  function endDrag(ev) {
-    if (!drag || drag.id !== ev.pointerId) return;
-    if (ev.type === "pointerup") commitWidth(drag.width, drag.width + ev.clientX - drag.x);
-    cancelDrag();
-  }
-  divider.addEventListener("pointerup", endDrag);
-  divider.addEventListener("pointercancel", endDrag);
-  divider.addEventListener("lostpointercapture", endDrag);
-  window.addEventListener("blur", cancelDrag);
-  divider.addEventListener("keydown", function (ev) {
-    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-    ev.preventDefault();
-    const width = side.offsetWidth;
-    commitWidth(width, width + (ev.key === "ArrowRight" ? 16 : -16));
-  });
-  window.addEventListener("resize", function () { showWidth(preferredWidth); });
-  showWidth(preferredWidth);
-})();
-</script>
 </body>
 </html>
