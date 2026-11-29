@@ -124,6 +124,7 @@
       const kind = data.dataset.wispKind;
       if (svg && !svg.dataset.rendered && ["flow","seq"].includes(kind)) window.WIKI[kind](svg.id,JSON.parse(data.textContent));
     }
+    if (result.entry && parent !== window) parent.postMessage({wiki:"entry",entry:result.entry},location.origin);
     const range = document.createRange();
     if (result.figure && document.getElementById(result.figure)) {
       range.selectNode(document.getElementById(result.figure).closest("figure"));
@@ -143,7 +144,7 @@
     if (dock.open && priorY >= 0 && priorY < innerHeight)
       window.scrollBy(0,range.getBoundingClientRect().top-priorY);
     highlight(chat,range);
-    if (result.entry && parent !== window) parent.postMessage({wiki:"entry",entry:result.entry},location.origin);
+    chat.input.disabled = false;
   }
   async function submit(chat, undo = false) {
     if (chat.busy || active !== chat) return;

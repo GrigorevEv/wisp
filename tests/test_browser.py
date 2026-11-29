@@ -54,6 +54,45 @@ class BrowserTest(WikiCase):
         self.assertEqual([data["selection"] for path,data in requests if "/generate/" in path],
                          ["Тема","Свежая тема"])
 
+    def test_delete_selection_and_undo_in_agent_panel(self):
+        from tests.test_server import ServerTest
+
+        note = self.create("Пример")
+        phrase = "Нажмите для примера"
+        note.write_text(note.read_text().replace('class="sub">Пример<', f'class="sub">До. {phrase}. После.<'))
+        self.cli("index")
+
+        async def exercise(base):
+            path = quote(note.relative_to(self.html).as_posix())
+            async with self.browser(base + "/#p=" + path) as (_, ev):
+                await self.until(ev, "document.querySelector('#view')?.contentDocument?.readyState==='complete'"
+                                     " && document.querySelector('#view').contentDocument.querySelector('p.sub')")
+                await ev("""const d=document.querySelector('#view').contentDocument, p=d.querySelector('p.sub');
+                    const node=p.lastChild, r=d.createRange();
+                    r.setStart(node,4); r.setEnd(node,node.textContent.indexOf(' После.'));
+                    d.getSelection().addRange(r);
+                    p.dispatchEvent(new KeyboardEvent('keyup',{key:'Shift',bubbles:true}));
+                    const f=document.querySelector('#wisp-chat input'); f.value='убери этот интерактив';
+                    f.form.requestSubmit();""")
+                await self.until(ev, "!document.querySelector('#wisp-undo').hidden")
+                self.assertEqual(await ev("p.textContent"), "До.  После.")
+                self.assertNotIn(phrase, note.read_text())
+                self.assertFalse(await ev("d.defaultView.CSS.highlights.has('wisp-target')"))
+                self.assertTrue(await ev("f.disabled"))
+                self.assertIn("удалён", await ev("document.querySelector('#wisp-chat [role=log]').textContent"))
+                # Поиск уже использует содержимое после удаления.
+                await ev("const q=document.querySelector('#q'); q.value='Нажмите'; q.dispatchEvent(new Event('input'))")
+                await self.until(ev, "document.querySelector('#list a[data-file]') === null")
+                await ev("document.querySelector('#wisp-undo').click()")
+                await self.until(ev, "!f.disabled && document.querySelector('#wisp-undo').hidden")
+                self.assertEqual(await ev("p.textContent"), f"До. {phrase}. После.")
+                self.assertTrue(await ev("d.defaultView.CSS.highlights.has('wisp-target')"))
+                await self.until(ev, "document.querySelector('#list a[data-file]')")
+                self.assertIn(f"До. {phrase}. После.", note.read_text())
+        with ServerTest.chat_server(self, lambda *_: dict(action="replace", text="", diagram=None)) as (base, requests):
+            asyncio.run(asyncio.wait_for(exercise(base), timeout=20))
+        self.assertEqual(requests[0][1]["selection"], phrase + ".")
+
     def test_selection_chat_with_mouse_keyboard_and_cancel(self):
         from tests.test_server import ServerTest
         import threading
