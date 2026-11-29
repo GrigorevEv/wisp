@@ -31,6 +31,7 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import html
+import io
 import json
 import os
 import posixpath
@@ -44,6 +45,12 @@ from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote
+
+if __package__:
+    from . import selection, selection_chat
+else:
+    import selection
+    import selection_chat
 
 PROJECT = Path(__file__).resolve().parent.parent
 HTML_DIR = PROJECT / "html"
@@ -250,7 +257,7 @@ def read(p):
 
 
 def stage_text(path, draft, text, keep_mtime=False):
-    draft.write_text(text, encoding="utf-8")
+    draft.write_bytes(text.encode("utf-8"))
     if path.exists():
         st = path.stat()
         draft.chmod(st.st_mode & 0o777)
@@ -1565,27 +1572,32 @@ def change_note(page, title=None, *, folder=None):
             updates[output] = revised
     updates[INDEX] = update_index(index, sorted(entries, key=lambda e: e["file"]), folders)
 
-    # Сначала готовим все файлы. При ошибке публикации восстанавливаем прежние версии.
+    publish(updates, original=page, destination=target, keep_others=True, preserve_move=folder is not None)
+    return page_key(target) if target else None
+
+
+def publish(updates, *, original=None, destination=None, keep_others=False, preserve_move=False):
+    """Подготовить все записи и восстановить исходные файлы при ошибке публикации."""
     with tempfile.TemporaryDirectory(prefix=".wisp-", dir=HTML_DIR) as tmp:
         staging = Path(tmp)
         backups = staging / "originals"
         backups.mkdir()
         stage_names = {path: str(i) for i, path in enumerate(updates)}
         for path, content in updates.items():
-            stage_text(page if path == target else path, staging / stage_names[path], content,
-                       keep_mtime=path != INDEX and (path != target or folder is not None))
+            stage_text(original if path == destination else path, staging / stage_names[path], content,
+                       keep_mtime=keep_others and path != INDEX and (path != destination or preserve_move))
             if path.exists():
                 os.link(path, backups / stage_names[path])
         published = []
         try:
             for path in updates:
-                if path == target and path != page:
+                if path == destination and path != original:
                     os.link(staging / stage_names[path], path)
                 else:
                     (staging / stage_names[path]).replace(path)
                 published.append(path)
-            if page != target:
-                page.unlink()
+            if original is not None and original != destination:
+                original.unlink()
         except OSError:
             for path in reversed(published):
                 backup = backups / stage_names[path]
@@ -1594,7 +1606,39 @@ def change_note(page, title=None, *, folder=None):
                 else:
                     path.unlink()
             raise
-    return page_key(target) if target else None
+
+
+def save_selection(page, transform):
+    with wiki_write_lock():
+        key = page_key(page)
+        if page.name == INDEX.name or page.is_symlink() or note_folder(key.split("/")[:-1]) != page.parent:
+            raise ValueError("Недопустимый путь заметки.")
+        source = page.read_bytes().decode()
+        revised = transform(selection.Document(source))
+        meta = page_meta(page, revised)
+        meta.pop("md", None)
+        meta["updated"] = today()
+        revised = set_json(revised, "wiki-meta", meta)
+        revised = re.sub(r'(<footer class="foot">)источник: <a href="[^"]*\.md">.*?</a> · ',
+                         r"\1", revised, count=1, flags=re.S)
+        revised = re.sub(r'(<footer class="foot">.*?обновлено )\d{4}-\d\d-\d\d',
+                         lambda m: m[1]+meta["updated"], revised, count=1, flags=re.S)
+        sub = r'<p\b[^>]*\bclass="sub"[^>]*>(.*?)</p>'
+        old_intro, intro = re.search(sub, source, re.S), re.search(sub, revised, re.S)
+        if intro and (not old_intro or intro[1] != old_intro[1]):
+            summary = html.unescape(re.sub("<[^>]+>", "", intro[1])).strip()
+            revised = re.sub(r'(<meta name="description" content=")[^"]*(">)',
+                             lambda m: m[1]+esc(summary)+m[2], revised, count=1)
+        index = INDEX.read_bytes().decode()
+        entries = get_json(index, "wiki-index")
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise ValueError("Не удалось прочитать индекс заметок.")
+        entry = index_entry(page, revised)
+        entries = [e for e in entries if e.get("file") != key] + [entry]
+        folders = vault_contents()[1]
+        index = update_index(index, sorted(entries, key=lambda e: e["file"]), folders)
+        publish({page: revised, INDEX: index})
+        return selection.Document(revised), entry
 
 
 class WikiHandler(SimpleHTTPRequestHandler):
@@ -1619,22 +1663,77 @@ class WikiHandler(SimpleHTTPRequestHandler):
 
     def send_head(self):
         url_path = self.path.partition("?")[0].removeprefix("/")
+        if url_path == "wisp-selection.js":
+            return self.representation(Path(__file__).with_name("selection.js").read_bytes(),
+                                       "text/javascript; charset=utf-8")
         page = self.note_path(url_path or "index.html")
         if page is None:
             self.send_error(404)
             return None
-        return super().send_head()
+        if page == INDEX:
+            source = page.read_bytes()
+            if b'm.wiki === "entry"' not in source:
+                # Старой главной нужен обработчик обновления поиска уже при первом открытии.
+                text = source.decode()
+                old = block(text, "script", "wiki-navigation")
+                if old:
+                    current = block(read(TEMPLATE.with_name("Индекс.html")), "script", "wiki-navigation")
+                    source = (text[:old.start()] + current[0] + text[old.end():]).encode()
+            return self.representation(source, "text/html; charset=utf-8")
+        doc = selection.Document(page.read_bytes().decode())
+        if self.command == "GET":
+            self.server.chats.remember(page, doc)
+        source = doc.marked(0, len(doc.source))
+        script = f'<script src="/wisp-selection.js" data-revision="{doc.revision}" defer></script>'
+        pos = source.lower().rfind("</body>")
+        pos = pos if pos >= 0 else len(source)
+        return self.representation((source[:pos] + script + source[pos:]).encode(), "text/html; charset=utf-8")
 
-    def requested_note(self):
+    def representation(self, payload, content_type):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        return io.BytesIO(payload)
+
+    def requested_note(self, prefix="/notes/"):
         host = "127.0.0.1:%d" % self.server.server_port
         if self.headers.get("Host") != host or self.headers.get("Origin") != "http://" + host:
             self.send_error(403)
             return
-        page = self.note_path(self.path[len("/notes/"):]) if self.path.startswith("/notes/") else None
+        page = self.note_path(self.path[len(prefix):]) if self.path.startswith(prefix) else None
         if page is None or page.name == INDEX.name:
             self.send_error(404)
             return
         return page
+
+    def do_POST(self):
+        page = self.requested_note("/chat/")
+        if page is None:
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 4 * 1024 * 1024:
+                raise ValueError("Недопустимый размер запроса.")
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError("Недопустимый запрос.")
+            response = self.server.chats.handle(page, data)
+            status = 200
+        except selection_chat.ChatError as exc:
+            status, response = exc.status, exc.data
+        except selection.Conflict as exc:
+            status, response = 409, {"error": str(exc)}
+        except (ValueError, TypeError) as exc:
+            status, response = 400, {"error": str(exc)}
+        except OSError:
+            status, response = 500, {"error": "Не удалось прочитать или сохранить заметку."}
+        payload = json.dumps(response, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def do_PATCH(self):
         page = self.requested_note()
@@ -1706,8 +1805,14 @@ class WikiHandler(SimpleHTTPRequestHandler):
         self.end_headers()
 
 
+class WikiServer(ThreadingHTTPServer):
+    def service_actions(self):
+        self.chats.expire()
+
+
 def cmd_serve(args):
-    with ThreadingHTTPServer((args.bind, args.port), WikiHandler) as server:
+    with WikiServer((args.bind, args.port), WikiHandler) as server:
+        server.chats = selection_chat.Chats(save_selection)
         print("Откройте http://127.0.0.1:%d/" % server.server_port, flush=True)
         try:
             server.serve_forever()
