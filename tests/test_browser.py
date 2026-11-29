@@ -281,6 +281,7 @@ if (divider) {
         folder = "База знаний/hardware/Шины #1"
         destination = self.html / folder / note.name
         destination.parent.mkdir(parents=True)
+        (self.html / "Работа/hardware").mkdir(parents=True)
         self.cli("index")
         anchor = quote("пример")
         query = "#q=" + quote("Шина") + "&p=" + quote(quote(note.relative_to(self.html).as_posix()) + "#" + anchor)
@@ -330,6 +331,7 @@ if (divider) {
     @unittest.skipUnless(os.name == "posix", "для канала ввода Chrome нужна POSIX-оболочка")
     def test_drag_note_to_closed_empty_and_nested_folders(self):
         note = self.create("Шина")
+        (self.html / "Работа").mkdir()
         (note.parent / "hardware").mkdir()
         (note.parent / "parts/cpu").mkdir(parents=True)
         self.cli("index")
@@ -353,6 +355,7 @@ if (divider) {
                     await command("Input.dispatchMouseEvent", type="mouseReleased", x=dest_x, y=dest_y, button="left")
                     return highlighted
 
+                self.assertFalse(await drop('button[data-tab="Работа"]'))
                 self.assertFalse(await drop("#stats"))
                 self.assertTrue(note.exists())
                 self.assertTrue(await drop('details[data-folder="База знаний/hardware"]:not([open]) > summary', "#recent a[data-file]"))
@@ -375,18 +378,24 @@ if (divider) {
     def test_rename_and_delete_nested_note_from_search(self):
         folder = "Проекты/Архив"
         page = self.create("План", "--folder", folder, "--tag", "задача")
+        self.create("Занято", section="Работа")
         self.cli("index")
         async def change(base):
             address = quote(page.relative_to(self.html).as_posix()) + "#" + quote("пример")
             async with self.browser(base + "/#q=" + quote("задача") + "&p=" + quote(address)) as (_, ev):
                 menu = """document.querySelector('#list a[data-file]').dispatchEvent(
                     new MouseEvent('contextmenu', {bubbles:true}));"""
-                await ev(menu + "window.prompt = () => 'Итог'; document.querySelector('#menu-rename').click()")
+                await ev(menu + """const answers=['Занято','Итог']; window.prompt = () => answers.shift() ?? null;
+                    document.querySelector('#menu-rename').click()""")
                 renamed = folder + "/itog.html"
                 await self.wait_for_file(ev, renamed)
                 self.assertFalse(page.exists())
                 self.assertEqual(await ev("new URLSearchParams(location.hash.slice(1)).get('p')"),
                                  quote(renamed) + "#" + quote("пример"))
+                await ev(menu + """window.confirm = message => { document.body.dataset.question=message; return false; };
+                    document.querySelector('#menu-delete').click()""")
+                self.assertIn("Итог", await ev("document.body.dataset.question"))
+                self.assertTrue((self.html / renamed).exists())
                 await ev(menu + "window.confirm = () => true; document.querySelector('#menu-delete').click()")
                 for _ in range(100):
                     if await ev("document.body.dataset.ready && !document.querySelector('#list a[data-file]')"):
@@ -396,6 +405,47 @@ if (divider) {
                 self.assertEqual(await ev("document.querySelector('#stats').textContent"), "Найдено: 0")
         with self.server() as base:
             asyncio.run(asyncio.wait_for(change(base), timeout=30))
+        self.cli("check", "--html-only")
+
+    @unittest.skipUnless(os.name == "posix", "для канала ввода Chrome нужна POSIX-оболочка")
+    def test_create_opens_empty_note_at_root_and_in_section(self):
+        (self.html / "Работа/Архив/Май").mkdir(parents=True)
+        self.create("Занято", "--alias", "Занято (2)")
+        self.cli("index")
+        # Существующая главная получит команды при первом открытии сервера.
+        self.index.write_text(self.index.read_text().replace('id="menu-create-note"', 'id="old-action"'))
+        before = self.index.read_bytes()
+
+        async def create(base):
+            async with self.browser(base + "/#t=" + quote("Работа")) as (_, ev):
+                await ev("""window.prompt = (message, suggested) => {
+                      if (!suggested) return 'Занято';
+                      document.body.dataset.cancelled = suggested;
+                      return null;
+                    }; document.querySelector('#create-note').click()""")
+                for _ in range(100):
+                    if await ev("document.body.dataset.cancelled"):
+                        break
+                    await asyncio.sleep(.02)
+                self.assertEqual(await ev("document.body.dataset.cancelled"), "Занято (3)")
+                self.assertEqual(self.index.read_bytes(), before)
+                await ev("""window.prompt = (message, suggested) => suggested === 'Занято (3)' ? 'Первая' :
+                      message === 'Название заметки' ? 'Занято' : null;
+                    document.querySelector('#create-note').click()""")
+                await self.wait_for_file(ev, "Работа/pervaya.html")
+                self.assertEqual(await ev("document.title"), "Первая — База знаний")
+                await ev("""document.querySelector('details[data-folder="Работа/Архив"]').open=true;
+                    document.querySelector('details[data-folder="Работа/Архив/Май"] > summary').dispatchEvent(
+                      new MouseEvent('contextmenu', {bubbles:true}));
+                    window.prompt = () => 'Вторая'; document.querySelector('#menu-create-note').click()""")
+                await self.wait_for_file(ev, "Работа/Архив/Май/vtoraya.html")
+                self.assertEqual(await ev("document.querySelectorAll('#list details[open]').length"), 2)
+                self.assertEqual(await ev("document.querySelector('#list a.on').textContent"), "Вторая")
+                self.assertEqual(await ev("document.title"), "Вторая — База знаний")
+                self.assertEqual(await ev("document.querySelector('#view').contentDocument.querySelector('h1').textContent"),
+                                 "Вторая")
+        with self.server() as base:
+            asyncio.run(asyncio.wait_for(create(base), timeout=30))
         self.cli("check", "--html-only")
 
     @unittest.skipUnless(os.name == "posix", "для канала ввода Chrome нужна POSIX-оболочка")

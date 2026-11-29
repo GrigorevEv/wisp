@@ -167,6 +167,44 @@ class ServerTest(WikiCase):
             before = [p.read_bytes() for p in (page,self.index)]
             self.assertEqual(post("undo")[0],409)
             self.assertEqual([p.read_bytes() for p in (page,self.index)],before)
+    def test_create_empty_note_and_reject_global_collisions(self):
+        folder = "Работа/Архив"
+        (self.html / folder).mkdir(parents=True)
+        other = self.create("Отчёт", "--alias", "Доклад")
+        self.cli("index")
+
+        with self.server() as base:
+            def create(title, dest=folder, origin=base):
+                request = Request(base + "/notes", data=json.dumps({"title": title, "folder": dest}).encode(),
+                                  headers={"Origin": origin, "Content-Type": "application/json"})
+                try:
+                    with urlopen(request, timeout=5) as response:
+                        return response.status, json.load(response)
+                except HTTPError as exc:
+                    exc.close()
+                    return exc.code, {}
+
+            for title, dest, origin, status in (
+                    ("нет", folder, "http://other.example", 403),
+                    ("", folder, base, 400), ("Тема", "", base, 400), ("Тема", "Работа/Нет", base, 404),
+                    ("оТЧёТ", folder, base, 409), ("Доклад", folder, base, 409)):
+                with self.subTest(title=title, dest=dest):
+                    self.assertEqual(create(title, dest, origin)[0], status)
+            title = "План <I> & тест"
+            with ThreadPoolExecutor() as pool:
+                results = list(pool.map(lambda dest: create(title, dest), (folder, "База знаний")))
+            self.assertEqual(sorted(status for status, _ in results), [201, 409])
+            result = next(data for status, data in results if status == 201)
+            path = self.html / result["file"]
+            source = path.read_text()
+            self.assertIn("<h1>План &lt;I&gt; &amp; тест</h1>", source)
+            self.assertNotIn('<section class="card"', source)
+            self.assertNotIn('<p class="sub">', source)
+            self.assertEqual(self.request(base, "PATCH", other, title)[0], 409)
+            entries = wiki.get_json(self.index.read_text(), "wiki-index")
+            self.assertEqual([e["file"] for e in entries if e["title"] == title], [result["file"]])
+        self.cli("check", "--html-only")
+
     def test_move_preserves_links_metadata_and_index(self):
         target = self.create("Шина")
         ref = self.create("Обзор")
@@ -229,14 +267,16 @@ class ServerTest(WikiCase):
 
     def test_move_errors_and_current_folder_preserve_files(self):
         page = self.create("Шина")
-        folder = self.html / "hardware"
+        folder = page.parent / "hardware"
         folder.mkdir()
+        (self.html / "Работа").mkdir()
         occupied = folder / page.name
         self.cli("index")
         occupied.write_text("Занято")
         before = [p.read_bytes() for p in (page, self.index, occupied)]
         with self.server() as base:
-            for dest, expected in (("База знаний", 200), ("", 400), ("hardware", 409), ("missing", 404), ("../", 400), (False, 400)):
+            for dest, expected in (("База знаний", 200), ("", 400), ("База знаний/hardware", 409),
+                                   ("Работа", 400), ("База знаний/missing", 404), ("../", 400), (False, 400)):
                 with self.subTest(dest=dest):
                     self.assertEqual(self.request(base, "PATCH", page, folder=dest)[0], expected)
         self.assertEqual([p.read_bytes() for p in (page, self.index, occupied)], before)
@@ -317,6 +357,8 @@ class ServerTest(WikiCase):
         self.create("Карта", "--folder", "maps")
         neighbor = self.html / "maps/karta.html"
         pending = '<span class="wl planned" data-target="Шина#Пример">Шина</span>'
+        link = '/' + quote(folder + "/shina.html") + '?theme=dark#пример'
+        self.index.write_text(self.index.read_text().replace('</main>', f"<a href='{link}'>Перейти</a></main>"))
         for ref in (root, neighbor):
             ref.write_text(ref.read_text().replace("</h1>", "</h1>" + pending))
         self.cli("links")
@@ -332,6 +374,7 @@ class ServerTest(WikiCase):
             status, payload = self.request(base, "PATCH", old, "Контроллер")
             self.assertEqual((status, json.loads(payload)), (200, {"file": folder + "/kontroller.html"}))
             new = quote(folder + "/kontroller.html")
+            self.assertIn(f"href='/{new}?theme=dark#пример'", self.index.read_text())
             self.assertIn(f'href="../{new}#пример"', root.read_text())
             self.assertIn(f'href="../{new}#пример"', neighbor.read_text())
             self.cli("check")

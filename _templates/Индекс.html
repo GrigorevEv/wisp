@@ -457,6 +457,7 @@ body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px)
   </div>
   <div id="directory-actions" hidden>
     <button id="create-tab" class="ix-btn" type="button">Создать вкладку</button>
+    <button id="create-note" class="ix-btn" type="button">Создать заметку</button>
     <button id="create-section" class="ix-btn" type="button">Создать раздел</button>
     <button id="tab-menu" class="ix-btn" type="button" aria-label="Действия вкладки" aria-controls="directory-menu">⋯</button>
   </div>
@@ -466,6 +467,7 @@ body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px)
   <button id="delete-note" type="button" hidden>Удалить заметку</button>
 </aside>
 <div id="directory-menu" popover>
+  <button id="menu-create-note" type="button">Создать заметку</button>
   <button id="directory-create" type="button">Создать раздел</button>
   <button id="directory-rename" type="button">Переименовать</button>
   <button id="directory-delete" type="button">Удалить</button>
@@ -476,7 +478,7 @@ body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px)
     <button id="menu-move" type="button" aria-controls="move-folders">Добавить в</button>
     <button id="menu-delete" type="button">Удалить заметку</button>
   </section>
-  <section id="move-folders" aria-label="Добавить в папку" hidden></section>
+  <section id="move-folders" aria-label="Добавить в раздел" hidden></section>
 </div>
 
 <main class="ix-view">
@@ -515,8 +517,8 @@ function parentFolder(path) { return path.slice(0, Math.max(0, path.lastIndexOf(
 var folders = JSON.parse($("wiki-folders") ? $("wiki-folders").textContent : "[]");
 var expanded = new Set();
 var directoryActions = $("directory-actions"), directoryMenu = $("directory-menu");
-var canEditDirectories = location.protocol === "http:" && location.hostname === "127.0.0.1";
-directoryActions.hidden = !canEditDirectories;
+var localServer = location.protocol === "http:" && location.hostname === "127.0.0.1";
+directoryActions.hidden = !localServer;
 /* Как в Obsidian: цифры, латиница, затем кириллица. */
 function cmpTitle(a, b) { return a.title.localeCompare(b.title, "en", { sensitivity: "base", numeric: true }); }
 function plural(n, a, b, c) { var m = n % 10, h = n % 100; return m === 1 && h !== 11 ? a : m >= 2 && m <= 4 && (h < 10 || h >= 20) ? b : c; }
@@ -605,7 +607,7 @@ function pageByUrl(address) {
 function setTab(t) {
   tab = tabs.includes(t) ? t : tabs[0] || "";
   directoryActions.dataset.folder = tab;
-  $("create-section").hidden = $("tab-menu").hidden = !tab;
+  $("create-note").hidden = $("create-section").hidden = $("tab-menu").hidden = !tab;
   [].forEach.call($("tabs").querySelectorAll("[data-tab]"), function (b) {
     var on = b.getAttribute("data-tab") === tab;
     b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
@@ -637,7 +639,7 @@ function treeRows(pages) {
   function rows(parent) {
     var subfolders = (children.get(parent) || []).map(function (f) {
       var name = esc(f.slice(f.lastIndexOf("/") + 1));
-      var more = canEditDirectories ? '<button class="ix-btn directory-more" type="button" aria-label="Действия раздела «' +
+      var more = localServer ? '<button class="ix-btn directory-more" type="button" aria-label="Действия раздела «' +
         name + '»" aria-controls="directory-menu">⋯</button>' : "";
       return '<li><details data-folder="' + esc(f) + '"' + (expanded.has(f) ? ' open' : '') + '><summary>' +
         name + more + '</summary><ul>' + rows(f) + '</ul></details></li>';
@@ -759,7 +761,7 @@ $("list").addEventListener("scroll", closeNoteMenu);
 window.addEventListener("blur", closeNoteMenu);
 window.addEventListener("resize", closeNoteMenu);
 function showDirectoryMenu(folder, x, y) {
-  if (!canEditDirectories || !folder) return;
+  if (!localServer || !folder) return;
   directoryMenu.dataset.folder = folder;
   var section = !!parentFolder(folder);
   $("directory-rename").textContent = section ? "Переименовать раздел" : "Переименовать вкладку";
@@ -782,7 +784,7 @@ $("list").addEventListener("click", function (ev) {
 [$("list"), $("tabs")].forEach(function (container) {
   container.addEventListener("contextmenu", function (ev) {
     var row = ev.target.closest("summary, [data-tab], button.ix-folder-result");
-    if (!row || !canEditDirectories) return;
+    if (!row || !localServer) return;
     ev.preventDefault();
     showDirectoryMenu(row.dataset.tab || row.closest("[data-folder]").dataset.folder, ev.clientX, ev.clientY);
   });
@@ -863,7 +865,9 @@ async function moveNote(page, folder) {
 $("menu-move").addEventListener("click", function () {
   var list = $("move-folders"), currentFolder = parentFolder(noteMenu.dataset.file);
   list.replaceChildren();
+  var sourceTab = tabOf(pageByFile(noteMenu.dataset.file));
   folders.forEach(function (folder) {
+    if (folder.split("/")[0] !== sourceTab) return;
     var button = document.createElement("button");
     button.type = "button";
     button.textContent = folder;
@@ -887,7 +891,10 @@ function highlightFolder(row) {
 }
 function endDrag() { dragged = null; highlightFolder(null); }
 function dropRow(ev) {
-  return dragged && ev.target.closest("details[data-folder] > summary, button.ix-folder-result, button[data-tab]");
+  var row = dragged && ev.target.closest("details[data-folder] > summary, button.ix-folder-result, button[data-tab]");
+  if (!row) return null;
+  var folder = row.dataset.tab || row.closest("[data-folder]").dataset.folder;
+  return folder.split("/")[0] === tabOf(dragged) ? row : null;
 }
 [$("list"), $("recent")].forEach(function (list) {
   list.addEventListener("dragstart", function (ev) {
@@ -922,38 +929,66 @@ function dropNote(ev) {
   });
   container.addEventListener("drop", dropNote);
 });
-$("menu-rename").addEventListener("click", async function () {
-  var page = pageByFile(noteMenu.dataset.file);
+function suggestTitle(title) {
+  var suffix = title.match(/^(.*) \((\d{1,6})\)$/);
+  var stem = suffix ? suffix[1] : title, number = suffix ? Number(suffix[2]) : 1;
+  var names = new Set();
+  PAGES.forEach(function (p) {
+    [p.title].concat(p.aliases).forEach(function (name) { names.add(name.toLowerCase()); });
+  });
+  var suggestion;
+  do { suggestion = stem + " (" + (++number) + ")"; } while (names.has(suggestion.toLowerCase()));
+  return suggestion;
+}
+async function nameNote(page, folder) {
   closeNoteMenu();
-  if (!page || $("delete-note").disabled) return;
-  if (location.protocol !== "http:" || location.hostname !== "127.0.0.1") {
-    alert("Для переименования откройте Wisp на локальном сервере.");
+  if ($("delete-note").disabled) return;
+  if (!localServer) {
+    alert("Для изменения заметки откройте Wisp на локальном сервере.");
     return;
   }
-  var title = prompt("Новое название заметки", page.title);
-  if (title === null || title.trim() === page.title) return;
-  if (!title.trim()) {
-    alert("Введите название заметки.");
-    return;
-  }
+  var message = page ? "Новое название заметки" : "Название заметки";
+  var title = page ? page.title : "";
   $("delete-note").disabled = true;
   try {
-    var response = await fetch("/notes/" + url(page), {
-      method: "PATCH", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: title.trim() })
-    });
-    if (response.status === 409 || response.status === 400) {
-      alert(response.status === 409 ? "Это название уже занято." : "Проверьте название заметки.");
+    while (true) {
+      title = prompt(message, title);
+      if (title === null) return;
+      title = title.trim();
+      if (page && title === page.title) return;
+      if (!title) { message = "Введите название заметки."; continue; }
+      var response = await fetch(page ? "/notes/" + url(page) : "/notes", {
+        method: page ? "PATCH" : "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(page ? {title: title} : {title: title, folder: folder})
+      });
+      if (response.status === 409) {
+        message = "Название занято. Выберите другое название.";
+        title = suggestTitle(title);
+        continue;
+      }
+      if (response.status === 400) { alert("Проверьте название и расположение заметки."); return; }
+      if (response.status === 404) { alert("Заметка, вкладка или раздел больше не существует."); return; }
+      if (!response.ok) throw new Error();
+      var result = await response.json();
+      if (page) reloadChangedPage(page, result);
+      else {
+        setTab(tabOf(result));
+        shown = url(result);
+        $("q").value = "";
+        saveHash();
+        location.reload();
+      }
       return;
     }
-    if (!response.ok) throw new Error();
-    reloadChangedPage(page, await response.json());
   } catch (err) {
-    alert("Не удалось переименовать заметку. Проверьте соединение с Wisp.");
+    alert("Не удалось сохранить заметку. Проверьте соединение с Wisp.");
   } finally {
     $("delete-note").disabled = false;
   }
-});
+}
+$("create-note").addEventListener("click", function () { nameNote(null, tab); });
+$("menu-create-note").addEventListener("click", function () { nameNote(null, directoryMenu.dataset.folder); });
+$("menu-rename").addEventListener("click", function () { nameNote(pageByFile(noteMenu.dataset.file)); });
 $("menu-delete").addEventListener("click", function () {
   closeNoteMenu();
   deleteNote(pageByFile(noteMenu.dataset.file));

@@ -862,7 +862,7 @@ def cmd_create(args):
     page = folder / page_file(name)
     if page.name == INDEX.name:
         raise SystemExit("это имя главной страницы")
-    if name in all_pages():
+    if any(name.casefold() == existing.casefold() for existing in all_pages()):
         raise SystemExit("уже есть заметка %s" % name)
     meta = {"title": name, "section": args.section, "sub": args.sub, "aliases": args.alias,
             "tags": args.tag, "term": "термин" in args.tag, "updated": today()}
@@ -1702,6 +1702,48 @@ def revise_note_links(source, meta, path, page, target, old_title, title):
     return revised
 
 
+def require_available_title(title, meta):
+    if any(title.casefold() == name.casefold() for name in [meta["title"], *(meta.get("aliases") or [])]):
+        raise FileExistsError(f"уже есть заметка с названием или синонимом «{title}»")
+
+
+def existing_note_folder(folder):
+    if not isinstance(folder, str):
+        raise ValueError("Укажите вкладку или раздел.")
+    folder.encode("utf-8")
+    directory = note_folder(folder.split("/"))
+    if not directory.is_dir():
+        raise FileNotFoundError()
+    return directory
+
+
+def check_note_destination(target, original=None):
+    if len(target.name) > 255:
+        raise ValueError("Название слишком длинное.")
+    if target.name == INDEX.name or (target != original and os.path.lexists(target)):
+        raise FileExistsError()
+
+
+def create_empty_note(title, folder):
+    index = read(INDEX)
+    require_tree_format(index)
+    directory = existing_note_folder(folder)
+    target = directory / page_file(title)
+    check_note_destination(target)
+    paths, folders = vault_contents()
+    entries = []
+    for path in paths:
+        entry = index_entry(path, read(path))
+        require_available_title(title, entry)
+        entries.append(entry)
+    meta = {"title": title, "section": "Входящие", "updated": today()}
+    source = build_page(meta, esc(title), "", "", [], "", directory=directory)
+    entries.append(index_entry(target, source))
+    index = update_index(index, sorted(entries, key=lambda e: e["file"]), folders)
+    publish({target: source, INDEX: index}, destination=target)
+    return page_key(target)
+
+
 def change_note(page, title=None, *, folder=None):
     """Переместить, переименовать или удалить заметку вместе с её связями и поисковым индексом."""
     index = read(INDEX)
@@ -1714,15 +1756,12 @@ def change_note(page, title=None, *, folder=None):
         raise ValueError("Индекс заметок устарел.")
     target = page.with_name(page_file(title)) if title else None
     if folder is not None:
-        directory = note_folder(folder.split("/"))
-        if not directory.is_dir():
-            raise FileNotFoundError()
+        directory = existing_note_folder(folder)
+        if directory.relative_to(HTML_DIR).parts[0] != page.relative_to(HTML_DIR).parts[0]:
+            raise ValueError("Перемещение возможно только внутри вкладки заметки.")
         target = directory / page.name
     if target:
-        if len(target.name) > 255:
-            raise ValueError("Название слишком длинное.")
-        if target.name == INDEX.name or (target != page and os.path.lexists(target)):
-            raise FileExistsError()
+        check_note_destination(target, page)
     if old_title == title or (folder is not None and target == page):
         return page_key(page)
 
@@ -1734,20 +1773,21 @@ def change_note(page, title=None, *, folder=None):
             continue
         source = read(path)
         meta = page_meta(path, source)
-        if title and path != page and any(title.casefold() == n.casefold()
-                                          for n in [meta["title"], *(meta.get("aliases") or [])]):
-            raise FileExistsError()
+        if title and path != page:
+            require_available_title(title, meta)
         output = target if path == page else path
         if folder is None:
             revised = revise_note_links(source, meta, path, page, target, old_title, title)
         else:
-            revised = move_note_links(source, path, output, {page: target})
+            revised = source
+        if target and target != page:
+            revised = move_note_links(revised, path, output, {page: target})
         entries.append(index_entry(output, revised))
         if revised != source or path != output:
             updates[output] = revised
     if folder is None:
         index = revise_note_links(index, {}, INDEX, page, target, old_title, title)
-    else:
+    if target and target != page:
         index = move_note_links(index, INDEX, INDEX, {page: target})
     updates[INDEX] = update_index(index, sorted(entries, key=lambda e: e["file"]), folders)
 
@@ -1763,7 +1803,7 @@ def publish(updates, *, original=None, destination=None, keep_others=False, pres
         backups.mkdir()
         stage_names = {path: str(i) for i, path in enumerate(updates)}
         for path, content in updates.items():
-            stage_text(original if path == destination else path, staging / stage_names[path], content,
+            stage_text(original if path == destination and original else path, staging / stage_names[path], content,
                        keep_mtime=keep_others and path != INDEX and (path != destination or preserve_move))
             if path.exists():
                 os.link(path, backups / stage_names[path])
@@ -1922,7 +1962,7 @@ class WikiHandler(SimpleHTTPRequestHandler):
             return super().send_head()
         if page == INDEX:
             source = page.read_bytes()
-            if TREE_FORMAT.encode() in source and b'<div id="directory-menu"' not in source:
+            if TREE_FORMAT.encode() in source and b'<button id="menu-create-note"' not in source:
                 source = sync_index_navigation(source.decode()).encode()
             return self.representation(source, "text/html; charset=utf-8")
         doc = selection.Document(page.read_bytes().decode())
@@ -1951,6 +1991,9 @@ class WikiHandler(SimpleHTTPRequestHandler):
     def requested_note(self, prefix="/notes/"):
         if not self.local_writer():
             return
+        return self.note_at_request_path(prefix)
+
+    def note_at_request_path(self, prefix="/notes/"):
         page = self.served_path(self.path[len(prefix):]) if self.path.startswith(prefix) else None
         if page is None or page.name == INDEX.name:
             self.send_error(404)
@@ -1983,6 +2026,9 @@ class WikiHandler(SimpleHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/directories":
             return self.directory_command()
+        if self.path == "/notes":
+            self.write_note(create=True)
+            return
         page = self.requested_note("/chat/")
         if page is None:
             return
@@ -2014,36 +2060,37 @@ class WikiHandler(SimpleHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_PATCH(self):
-        page = self.requested_note()
-        if page is None:
+        self.write_note(create=False)
+
+    def write_note(self, *, create):
+        if not self.local_writer() or (not create and self.note_at_request_path() is None):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 8192:
                 raise ValueError()
-            data = json.loads(self.rfile.read(size).decode("utf-8"))
+            data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise ValueError()
-            if "folder" in data:
-                folder = data["folder"]
-                if not isinstance(folder, str) or "title" in data:
-                    raise ValueError()
-                folder.encode("utf-8")
-                change = {"folder": folder}
-            else:
+            if create or "folder" not in data:
                 title = data.get("title")
-                if not isinstance(title, str) or not title.strip():
+                if not isinstance(title, str) or not title.strip() or any(ord(c) < 32 for c in title.strip()):
                     raise ValueError()
                 title = title.strip()
                 title.encode("utf-8")
-                if any(ord(c) < 32 for c in title):
-                    raise ValueError()
                 change = {"title": title}
+            elif "title" in data or not isinstance(data["folder"], str):
+                raise ValueError()
+            else:
+                change = {"folder": data["folder"]}
             with wiki_write_lock():
-                page = self.requested_note()
-                if page is None:
-                    return
-                filename = change_note(page, **change)
+                if create:
+                    filename = create_empty_note(title, data.get("folder"))
+                else:
+                    page = self.note_at_request_path()
+                    if page is None:
+                        return
+                    filename = change_note(page, **change)
         except FileExistsError:
             self.send_error(409)
             return
@@ -2056,12 +2103,7 @@ class WikiHandler(SimpleHTTPRequestHandler):
         except OSError:
             self.send_error(500)
             return
-        payload = json.dumps({"file": filename}).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
+        self.send_json(201 if create else 200, {"file": filename})
 
     def do_DELETE(self):
         page = self.requested_note()

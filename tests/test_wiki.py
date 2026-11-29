@@ -164,7 +164,7 @@ w.main()
 
     def test_failed_publication_restores_every_file(self):
         target, _ = self.linked_notes()
-        (self.html / "hardware").mkdir()
+        (target.parent / "hardware").mkdir()
         before = {p: p.read_bytes() for p in self.html.rglob("*.html")}
         replace = Path.replace
 
@@ -174,10 +174,14 @@ w.main()
             return replace(path, destination)
 
         with patch.multiple(wiki, HTML_DIR=self.html, INDEX=self.index), patch.object(Path, "replace", interrupt):
-            for change in ({"title": "Другое"}, {"folder": "hardware"}):
+            for change in ({"title": "Другое"}, {"folder": "База знаний/hardware"}):
                 with self.subTest(change=change), self.assertRaises(OSError):
                     wiki.change_note(target, **change)
                 self.assertEqual(before, {p: p.read_bytes() for p in self.html.rglob("*.html")})
+
+            with self.assertRaises(OSError):
+                wiki.create_empty_note("Другая", "База знаний/hardware")
+            self.assertEqual(before, {p: p.read_bytes() for p in self.html.rglob("*.html")})
 
     def test_check_compares_search_data_and_keeps_good_index(self):
         target = self.create("Тема")
