@@ -12,6 +12,7 @@
 <script type="application/json" id="wiki-sections">[{"t":"Хранение данных","subs":[]},{"t":"SCST","subs":[]},{"t":"Железо","subs":[]},{"t":"Linux","subs":["Пакеты"]},{"t":"Разработка","subs":["Git","Тестирование","Безопасность"]},{"t":"Данные и распределённые системы","subs":[]},{"t":"Сеть и веб","subs":[]},{"t":"AI","subs":[]},{"t":"Менеджмент","subs":[]},{"t":"Инструменты","subs":[]},{"t":"Работа","subs":[]},{"t":"Встречи","subs":[]},{"t":"Входящие","subs":[]}]</script>
 <!-- Данные страниц. Перезаписывает `wiki_html.py index`, руками не править. -->
 <script type="application/json" id="wiki-folders">[]</script>
+<script type="application/json" id="wiki-folder-times">{}</script>
 <script type="application/json" id="wiki-index">[]</script>
 <style id="wiki-css">
 /* ============================================================
@@ -440,6 +441,11 @@ pre.wg-code .c { color: var(--muted); }
 body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px) minmax(0, 1fr); }
 .ix-side { position: relative; min-width: 0; }
 .ix-tabs { flex-wrap: wrap; }
+#tree-sort {
+  align-self: flex-start; max-width: calc(100% - 24px); margin: 0 12px 6px; padding: 3px 6px;
+  font: inherit; font-size: 13px; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 4px;
+}
 .ix-divider { position: absolute; z-index: 1; inset-block: 0; right: -6px; width: 12px; cursor: col-resize; touch-action: none; }
 .ix-divider::before { content: ""; position: absolute; inset: 0 5px; }
 .ix-divider::after { content: ""; position: absolute; top: 50%; left: 4px; width: 4px; height: 28px; transform: translateY(-50%); border-radius: 2px; background: var(--node-stroke); }
@@ -489,8 +495,8 @@ body.ix-app:not(.collapsed) { grid-template-columns: var(--sidebar-width, 320px)
       <p class="sub" id="home-stats"></p>
       <section class="card"><h2>Как пользоваться</h2>
         <ul>
-          <li>Слева — заметки по алфавиту. Заметка открывается здесь, справа.</li>
-          <li id="wiki-tree-help">Каталоги в html/ задают вкладки, вложенные каталоги — разделы. Нажмите на раздел, чтобы раскрыть его. Поиск охватывает все вкладки.</li>
+          <li>Выберите заметку в списке слева, чтобы открыть её справа.</li>
+          <li id="wiki-tree-help">Каталоги в html/ задают вкладки, вложенные каталоги — разделы. Нажмите на раздел, чтобы раскрыть его. Над списком можно выбрать порядок вкладки. Поиск охватывает все вкладки.</li>
           <li>Поиск — поле над списком, клавиши <kbd>/</kbd> или <kbd>Ctrl</kbd> <kbd>K</kbd>. Ищутся все слова сразу, по началу слова; регистр и ё/е не важны. <kbd>Enter</kbd> открывает первую найденную заметку, <kbd>Esc</kbd> очищает поле.</li>
           <li>Кнопка <b>«</b> над списком сворачивает его, <b>»</b> — разворачивает.</li>
         </ul>
@@ -515,12 +521,14 @@ function url(p, id) {
 }
 function parentFolder(path) { return path.slice(0, Math.max(0, path.lastIndexOf("/"))); }
 var folders = JSON.parse($("wiki-folders") ? $("wiki-folders").textContent : "[]");
+var folderTimes = JSON.parse($("wiki-folder-times") ? $("wiki-folder-times").textContent : "{}");
 var expanded = new Set();
 var directoryActions = $("directory-actions"), directoryMenu = $("directory-menu");
 var localServer = location.protocol === "http:" && location.hostname === "127.0.0.1";
 directoryActions.hidden = !localServer;
 /* Как в Obsidian: цифры, латиница, затем кириллица. */
-function cmpTitle(a, b) { return a.title.localeCompare(b.title, "en", { sensitivity: "base", numeric: true }); }
+var names = new Intl.Collator("en", { sensitivity: "base", numeric: true });
+function cmpTitle(a, b) { return names.compare(a.title, b.title); }
 function plural(n, a, b, c) { var m = n % 10, h = n % 100; return m === 1 && h !== 11 ? a : m >= 2 && m <= 4 && (h < 10 || h >= 20) ? b : c; }
 function item(p, inner) { return '<a class="ix-t" draggable="true" href="' + url(p) + '" target="view" data-file="' + esc(p.file) + '">' + (inner || esc(p.title)) + "</a>"; }
 
@@ -579,7 +587,7 @@ function snippet(p, qs) {
   return (a > 0 ? "… " : "") + marks(cut, qs) + (b < src.length ? " …" : "");
 }
 
-/* ---------- Список слева: все заметки по алфавиту или результаты поиска ---------- */
+/* ---------- Дерево вкладки и результаты поиска ---------- */
 PAGES.sort(cmpTitle);
 var current = "", first = null;
 
@@ -598,7 +606,18 @@ tabs.forEach(function (name) {
 });
 function tabOf(p) { return p.file.split("/")[0]; }
 function inTab(p) { return tabOf(p) === tab; }
-function cmpInTab(a, b) { return tab === "Встречи" ? cmpTitle(b, a) : cmpTitle(a, b); }
+var sortControl = document.createElement("select"), tabOrders = new Map();
+sortControl.id = "tree-sort";
+sortControl.setAttribute("aria-label", "Порядок во вкладке");
+sortControl.add(new Option("Сначала свежие", "recent"));
+sortControl.add(new Option("По алфавиту", "title"));
+$("stats").before(sortControl);
+function noteTime(p) { return p.updatedAt ?? (Date.parse(p.updated) / 1000 || 0); }
+sortControl.addEventListener("change", function () {
+  tabOrders.set(tab, sortControl.value);
+  try { localStorage.setItem("wiki-sort:" + tab, sortControl.value); } catch (e) {}
+  renderAll();
+});
 function pageByFile(file) { for (var i = 0; i < PAGES.length; i++) if (PAGES[i].file === file) return PAGES[i]; return null; }
 function pageByUrl(address) {
   if (!address) return null;
@@ -608,6 +627,12 @@ function setTab(t) {
   tab = tabs.includes(t) ? t : tabs[0] || "";
   directoryActions.dataset.folder = tab;
   $("create-note").hidden = $("create-section").hidden = $("tab-menu").hidden = !tab;
+  if (!tabOrders.has(tab)) {
+    var order;
+    try { order = localStorage.getItem("wiki-sort:" + tab); } catch (e) {}
+    tabOrders.set(tab, order === "title" ? "title" : "recent");
+  }
+  sortControl.value = tabOrders.get(tab);
   [].forEach.call($("tabs").querySelectorAll("[data-tab]"), function (b) {
     var on = b.getAttribute("data-tab") === tab;
     b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
@@ -628,23 +653,37 @@ function markCurrent() {
     a.classList.add("on"); if (!$("q").value) a.scrollIntoView({ block: "nearest" }); }
 }
 function treeRows(pages) {
-  var children = new Map(), notes = new Map();
+  var children = new Map(), notes = new Map(), latest = new Map();
+  var recentFirst = sortControl.value === "recent";
   function append(map, parent, value) {
     if (!map.has(parent)) map.set(parent, []);
     map.get(parent).push(value);
   }
-  folders.slice().sort(function (a, b) { return a.localeCompare(b, "ru", {numeric: true}); })
-    .forEach(function (f) { append(children, parentFolder(f), f); });
-  pages.forEach(function (p) { append(notes, parentFolder(p.file), p); });
+  folders.forEach(function (f) { append(children, parentFolder(f), f); });
+  pages.forEach(function (p) {
+    var parent = parentFolder(p.file);
+    append(notes, parent, p);
+    if (recentFirst) {
+      var stamp = noteTime(p);
+      for (var f = parent; f && stamp > (latest.get(f) ?? -Infinity); f = parentFolder(f)) latest.set(f, stamp);
+    }
+  });
+  function folderTime(f) { return latest.get(f) ?? folderTimes[f] ?? 0; }
+  function cmpFolder(a, b) {
+    return (recentFirst && folderTime(b) - folderTime(a)) || names.compare(a, b);
+  }
+  function cmpNote(a, b) {
+    return (recentFirst && noteTime(b) - noteTime(a)) || cmpTitle(a, b);
+  }
   function rows(parent) {
-    var subfolders = (children.get(parent) || []).map(function (f) {
+    var subfolders = (children.get(parent) || []).sort(cmpFolder).map(function (f) {
       var name = esc(f.slice(f.lastIndexOf("/") + 1));
       var more = localServer ? '<button class="ix-btn directory-more" type="button" aria-label="Действия раздела «' +
         name + '»" aria-controls="directory-menu">⋯</button>' : "";
       return '<li><details data-folder="' + esc(f) + '"' + (expanded.has(f) ? ' open' : '') + '><summary>' +
         name + more + '</summary><ul>' + rows(f) + '</ul></details></li>';
     });
-    var items = (notes.get(parent) || []).map(function (p) { return "<li>" + item(p) + "</li>"; });
+    var items = (notes.get(parent) || []).sort(cmpNote).map(function (p) { return "<li>" + item(p) + "</li>"; });
     return subfolders.concat(items).join("");
   }
   return tab ? rows(tab) : "";
@@ -656,7 +695,7 @@ $("list").addEventListener("toggle", function (ev) {
   }
 }, true);
 function renderAll() {
-  var ps = PAGES.filter(inTab).sort(cmpInTab);
+  var ps = PAGES.filter(inTab);
   var rows = treeRows(ps);
   $("list").innerHTML = rows || '<li class="ix-empty">Во вкладке пока нет заметок.</li>';
   $("stats").textContent = ps.length + " " + plural(ps.length, "заметка", "заметки", "заметок");
@@ -665,6 +704,7 @@ function renderAll() {
 function search() {
   closeNoteMenu();
   var raw = $("q").value, qs = words(raw);
+  sortControl.hidden = !tab || qs.length > 0;
   if (!qs.length) { renderAll(); first = null; saveHash(); return; }
   var res = [];
   PAGES.forEach(function (p) { var sc = score(p, qs); if (sc) res.push([sc, p]); });
@@ -814,6 +854,16 @@ async function editDirectory(action, folder, suggestion) {
     }
     if (!response.ok) { alert(result.error); return; }
     var focusFolder = result.folder;
+    if (!section && action !== "create" && folder !== focusFolder) {
+      try {
+        var savedOrder = localStorage.getItem("wiki-sort:" + folder);
+        if (action === "rename") {
+          if (savedOrder) localStorage.setItem("wiki-sort:" + focusFolder, savedOrder);
+          else localStorage.removeItem("wiki-sort:" + focusFolder);
+        }
+        localStorage.removeItem("wiki-sort:" + folder);
+      } catch (e) {}
+    }
     var state = new URLSearchParams();
     state.set("t", focusFolder.split("/")[0]);
     if (focusFolder) state.set("d", focusFolder);

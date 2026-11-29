@@ -550,9 +550,13 @@ if (divider) {
                 await click("#directory-create")
                 await wait_for("document.querySelector('details[open] details[open]')?.dataset.folder === 'Работа/Архив/Зима'")
                 await click("#tab-menu")
+                await evaluate("""var sort = document.querySelector('#tree-sort');
+                    sort.value = 'title'; sort.dispatchEvent(new Event('change'));""")
                 await evaluate("window.prompt = () => 'Моя вкладка'")
                 await click("#directory-rename")
                 await wait_for("document.querySelector('#tabs .on')?.textContent === 'Моя вкладка'")
+                self.assertEqual(await evaluate("document.querySelector('#tree-sort').value"), "title")
+                self.assertIsNone(await evaluate("localStorage.getItem('wiki-sort:Работа')"))
                 await click("#tab-menu")
                 await evaluate("window.confirm = () => true; window.alert = m => document.body.dataset.error = m")
                 await click("#directory-delete")
@@ -573,6 +577,7 @@ if (divider) {
                     await wait_for(f"!Array.from(document.querySelectorAll('#tabs [data-tab],details[data-folder]'))"
                                    f".some(e => (e.dataset.tab || e.dataset.folder).split('/').pop() === {json.dumps(name)})")
                 self.assertTrue(await evaluate("document.querySelector('#create-tab').checkVisibility()"))
+                self.assertIsNone(await evaluate("localStorage.getItem('wiki-sort:Моя вкладка')"))
         with self.server() as base:
             asyncio.run(asyncio.wait_for(exercise(base), timeout=45))
         self.assertEqual(wiki.get_json(self.index.read_text(), "wiki-folders"), [])
@@ -604,16 +609,59 @@ if (divider) {
         self.cli("index")
         self.assertNotIn('data-tab="Идеи"', self.sidebar("#t=" + quote("Идеи")))
 
+    @unittest.skipUnless(os.name == "posix", "для канала ввода Chrome нужна POSIX-оболочка")
+    def test_tab_tree_sorting_and_persistence(self):
+        tab = "Встречи"
+        for title, folder in (("Апрель", tab), ("Январь", tab),
+                              ("Итог", tab + "/Акты"), ("Архив", tab + "/Ящики/Акты"),
+                              ("Обзор", tab + "/Ящики/Ядро/Глубже"), ("План", "Работа")):
+            self.create(title, "--folder", folder)
+        for name in ("Альфа", "Ясень"):
+            (self.html / tab / name).mkdir()
+            self.cli("index")
+
+        async def verify(address):
+            async with self.browser(address) as (cmd, ev):
+                async def rows(folder=""):
+                    selector = ('details[data-folder="' + folder + '"] > ul') if folder else "#list"
+                    return await ev("Array.from(document.querySelector(" + json.dumps(selector)
+                                    + ").children, li => li.querySelector('summary, a').firstChild.textContent)")
+                async def switch(name):
+                    await ev("document.querySelector(" + json.dumps('[data-tab="' + name + '"]') + ").click()")
+                await switch(tab)
+                self.assertEqual(await rows(), ["Ясень", "Альфа", "Ящики", "Акты", "Январь", "Апрель"])
+                self.assertEqual(await rows(tab + "/Ящики"), ["Ядро", "Акты"])
+                await ev("""document.querySelector('details[data-folder="Встречи/Ящики"] > summary').click()""")
+                await ev("new Promise(requestAnimationFrame)")
+                await ev("var order = document.getElementById('tree-sort'); order.value = 'title';"
+                         "order.dispatchEvent(new Event('change'))")
+                self.assertEqual(await rows(), ["Акты", "Альфа", "Ясень", "Ящики", "Апрель", "Январь"])
+                self.assertEqual(await rows(tab + "/Ящики"), ["Акты", "Ядро"])
+                self.assertTrue(await ev("!!document.querySelector('details[open]')"))
+                await switch("Работа")
+                self.assertEqual(await ev("order.value"), "recent")
+                await switch(tab)
+                self.assertEqual(await ev("order.value"), "title")
+                await cmd("Page.reload")
+                for _ in range(100):
+                    if await ev("document.querySelector('#tree-sort')?.value === 'title'"):
+                        break
+                    await asyncio.sleep(.02)
+                self.assertEqual(await rows(), ["Акты", "Альфа", "Ясень", "Ящики", "Апрель", "Январь"])
+        with self.server() as base:
+            for home in (self.index.as_uri(), base + "/"):
+                asyncio.run(asyncio.wait_for(verify(home), timeout=30))
+
     def test_global_search_and_meeting_order(self):
-        self.create("2026-01-10 План", section="Встречи")
         self.create("2026-02-03 План", section="Встречи")
+        self.create("2026-01-10 План", section="Встречи")
         self.create("Памятка")
         self.cli("index")
         result = self.sidebar("#q=" + quote("план"))
         self.assertIn("Найдено: 2", result)
         self.assertEqual(re.findall(r'data-file="([^"]+)"', result), ["Встречи/2026-01-10-plan.html", "Встречи/2026-02-03-plan.html"])
         meetings = self.sidebar("#t=" + quote("Встречи"))
-        self.assertEqual(re.findall(r'data-file="([^"]+)"', meetings), ["Встречи/2026-02-03-plan.html", "Встречи/2026-01-10-plan.html"])
+        self.assertEqual(re.findall(r'data-file="([^"]+)"', meetings), ["Встречи/2026-01-10-plan.html", "Встречи/2026-02-03-plan.html"])
 
     def test_folders_before_notes_and_global_folder_search(self):
         (self.html / "База знаний/hardware/cpu").mkdir(parents=True)

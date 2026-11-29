@@ -57,6 +57,11 @@ class DirectoryTest(WikiCase):
                 source = wiki.set_json(source, "wiki-tips", {"План": href})
             path.write_text(source)
         self.cli("index", "--html-only")
+        empty_key = empty.relative_to(self.html).as_posix()
+        empty_stamp = wiki.get_json(self.index.read_text(), "wiki-folder-times")[empty_key]
+        # После удаления содержимого время каталога может отличаться от сохранённого.
+        (empty / "черновик").touch()
+        (empty / "черновик").unlink()
         mtime = page.stat().st_mtime_ns
         with self.server() as base:
             for old, name in (("Работа/Архив", "Архив #1"), ("Работа", "Бюро")):
@@ -66,6 +71,10 @@ class DirectoryTest(WikiCase):
                 sibling = self.html / destination / sibling.relative_to(self.html / old)
                 self.assertFalse((self.html / old).exists())
                 self.assertTrue((page.parent / "Пусто").is_dir())
+                times = wiki.get_json(self.index.read_text(), "wiki-folder-times")
+                self.assertNotIn(empty_key, times)
+                empty_key = (page.parent / "Пусто").relative_to(self.html).as_posix()
+                self.assertEqual(times[empty_key], empty_stamp)
                 self.assertEqual((page.parent / "карта.png").read_bytes(), b"cover")
                 self.assertIn('src="%D0%BA%D0%B0%D1%80%D1%82%D0%B0.png"', page.read_text())
                 self.assertEqual(page.stat().st_mtime_ns, mtime)

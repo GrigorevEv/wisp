@@ -1,3 +1,4 @@
+from datetime import datetime
 import os
 import re
 from unittest.mock import patch
@@ -26,6 +27,43 @@ class CommandTest(WikiCase):
         for command in ("index", "sync", "check"):
             self.assertIn("migrate-tree", self.cli(command, ok=False))
             self.assertEqual(self.index.read_bytes(), legacy)
+
+    def test_tree_times_survive_reindex_move_and_legacy_dates(self):
+        page = self.create("План")
+        other = self.create("Факт")
+        empty = self.html / "База знаний" / "Архив"
+        empty.mkdir()
+        self.cli("index")
+
+        def entries():
+            return {e["title"]: e["updatedAt"] for e in wiki.get_json(self.index.read_text(), "wiki-index")}
+
+        self.assertGreater(entries()["Факт"], entries()["План"])
+        created = wiki.get_json(self.index.read_text(), "wiki-folder-times")["База знаний/Архив"]
+        # Прежняя страница с датой без часов и страница без даты.
+        first = datetime(2001, 1, 23, 10, 15).timestamp()
+        for path, offset, day in ((page, 0, "2001-01-23"), (other, 3600, None)):
+            source = path.read_text()
+            meta = wiki.get_json(source, "wiki-meta")
+            meta.pop("updatedAt", None)
+            meta["updated"] = day
+            path.write_text(wiki.set_json(source, "wiki-meta", meta))
+            os.utime(path, (first + offset, first + offset))
+        self.cli("index")
+        self.assertEqual(entries(), {"План": first, "Факт": first + 3600})
+        with self.server() as base:
+            self.assertEqual(self.request(base, "PATCH", page, folder="База знаний/Архив")[0], 200)
+            self.assertEqual(entries()["План"], first)
+            self.assertEqual(self.request(base, "PATCH", empty / page.name, "Итог")[0], 200)
+        updated = entries()
+        self.assertGreater(updated["Итог"], updated["Факт"])
+        self.cli("index")
+        self.assertEqual(entries(), updated)
+        self.assertEqual(wiki.get_json(self.index.read_text(), "wiki-folder-times")["База знаний/Архив"], created)
+        self.index.write_text(wiki.set_json(self.index.read_text(), "wiki-folder-times", None))
+        self.assertIn("запусти index", self.cli("check", ok=False))
+        self.cli("index")
+        self.cli("check")
 
     def test_nested_index_and_empty_folder(self):
         (self.html / "hardware" / "cpu").mkdir(parents=True)
@@ -162,6 +200,8 @@ class CommandTest(WikiCase):
             'function treeRows(pages)', 'function oldTreeRows(pages)')
         old_menu = '<div id="note-menu" popover><button id="menu-rename">Переименовать</button></div>'
         source = re.sub(r'<div id="note-menu" popover>.*?</div>', old_menu, source, flags=re.S)
+        source = source.replace("Выберите заметку в списке слева, чтобы открыть её справа.",
+                                "Слева — заметки по алфавиту. Заметка открывается здесь, справа.")
         blocks = (("style", "wiki-sidebar-css"), ("script", "wiki-sidebar"))
         for tag, ident in blocks:
             existing = wiki.block(source, tag, ident)
@@ -172,6 +212,7 @@ class CommandTest(WikiCase):
         updated = self.index.read_text()
         for tag, ident in blocks:
             self.assertIsNotNone(wiki.block(updated, tag, ident), ident)
+        self.assertNotIn("Слева — заметки по алфавиту.", updated)
         self.assertIn("<title>Моя база</title>", updated)
         self.assertEqual(updated.count('id="menu-move"'), 1)
         self.assertEqual(updated.count("function treeRows(pages)"), 1)
