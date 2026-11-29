@@ -999,6 +999,7 @@ def sync_index_navigation(source):
     source = source.replace("<li>Слева — заметки по алфавиту. Заметка открывается здесь, справа.</li>",
                             "<li>Выберите заметку в списке слева, чтобы открыть её справа.</li>", 1)
     for tag, ident, closing in (("style", "wiki-sidebar-css", "</head>"),
+                                ("style", "wiki-panels-css", "</head>"),
                                 ("div", "directory-actions", '<label class="ix-search"'),
                                 ("div", "directory-menu", "<main"), ("div", "note-menu", "<main"),
                                 ("script", "wiki-navigation", "</body>"), ("script", "wiki-sidebar", "</body>")):
@@ -2011,6 +2012,13 @@ class WikiHandler(SimpleHTTPRequestHandler):
 
     def send_head(self):
         url_path = self.path.partition("?")[0].removeprefix("/")
+        if url_path in ("wisp-panels.js", "wisp-panels.css"):
+            template = read(TEMPLATE.with_name("Индекс.html"))
+            if url_path.endswith(".js"):
+                content, mime = block(template, "script", "wiki-sidebar"), "text/javascript"
+            else:
+                content, mime = block(template, "style", "wiki-panels-css"), "text/css"
+            return self.representation(content[1].encode(), mime + "; charset=utf-8")
         if url_path == "wisp-selection.js":
             return self.representation(Path(__file__).with_name("selection.js").read_bytes(),
                                        "text/javascript; charset=utf-8")
@@ -2023,7 +2031,8 @@ class WikiHandler(SimpleHTTPRequestHandler):
         if page == INDEX:
             source = page.read_bytes()
             if TREE_FORMAT.encode() in source and (
-                    b'<button id="menu-create-note"' not in source or b'sortControl.id = "tree-sort"' not in source):
+                    b'<button id="menu-create-note"' not in source or b'sortControl.id = "tree-sort"' not in source
+                    or b'id="agent-toggle"' not in source):
                 source = sync_index_navigation(source.decode()).encode()
             return self.representation(source, "text/html; charset=utf-8")
         doc = selection.Document(page.read_bytes().decode())

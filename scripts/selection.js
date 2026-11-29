@@ -1,24 +1,28 @@
-(() => {
+(async () => {
   "use strict";
   const script = document.currentScript;
   let revision = script.dataset.revision;
   let active = null;
-  let dragging = false;
-  const endpoint = "/chat" + location.pathname;
+  let pending = null;
+  let host = window;
+  try {
+    if (parent !== window && parent.document.getElementById("view") === frameElement && parent.wispPanels)
+      host = parent;
+  } catch { /* Заметка встроена в стороннюю страницу. */ }
+  if (host === window) {
+    const css = document.createElement("link");
+    css.rel = "stylesheet";
+    css.href = "/wisp-panels.css";
+    document.head.append(css);
+    await import("/wisp-panels.js");
+  }
+  const dock = host.wispPanels;
+  const ui = host.document;
+  const content = ui.getElementById("agent-content"), empty = ui.getElementById("agent-empty");
   const style = document.createElement("style");
-  style.textContent = `
-    ::highlight(wisp-target){background:#f6d878;color:#221b0b}
-    #wisp-chat{position:fixed;z-index:2147483646;box-sizing:border-box;width:min(340px,calc(100vw - 16px));
-      background:Canvas;color:CanvasText;border:1px solid GrayText;border-radius:8px;padding:10px;
-      font:14px/1.4 system-ui;overflow:auto;max-height:min(260px,45vh);text-align:left}
-    #wisp-chat input{box-sizing:border-box;width:100%;padding:7px;font:inherit;color:inherit;background:Canvas;
-      border:1px solid GrayText;border-radius:4px}
-    #wisp-chat output,#wisp-chat [role=log]{display:block;white-space:pre-wrap;overflow-wrap:anywhere}
-    #wisp-chat [role=log]{max-height:6em;overflow:auto}
-    #wisp-chat [role=log]>div,#wisp-chat output:not(:empty){margin-bottom:6px}
-    #wisp-chat button{font:inherit;margin:6px 8px 0 0;cursor:pointer}
-  `;
+  style.textContent = "::highlight(wisp-target){background:#f6d878;color:#221b0b}";
   document.head.append(style);
+  const endpoint = "/chat" + location.pathname;
 
   async function post(data, keepalive = false) {
     let response;
@@ -38,6 +42,7 @@
     if (!chat) return;
     active = null;
     chat.panel.remove();
+    empty.hidden = false;
     CSS.highlights.delete("wisp-target");
     if (chat.id) post({action:"close", dialog:chat.id}, true).catch(() => {});
   }
@@ -62,20 +67,9 @@
     }
     return first && {start:first, end:last, quote:range.toString(), revision};
   }
-  function position() {
-    if (!active) return;
-    const {range,panel} = active;
-    const r = range.getBoundingClientRect();
-    const box = panel.getBoundingClientRect();
-    panel.style.left = Math.max(8, Math.min(r.left, innerWidth-box.width-8))+"px";
-    const below = r.bottom+6;
-    panel.style.top = Math.max(8, Math.min(innerHeight-box.height-8,
-      below+box.height <= innerHeight || r.top < box.height+6 ? below : r.top-box.height-6))+"px";
-  }
   function highlight(chat, range) {
     chat.range = range;
     CSS.highlights.set("wisp-target",new Highlight(range));
-    position();
   }
   function parseView(markup) {
     return new DOMParser().parseFromString(markup,"text/html").querySelector(".wrap");
@@ -122,7 +116,7 @@
   function restore(chat, result) {
     const priorY = chat.range.getBoundingClientRect().top;
     const fresh = parseView(result.view);
-    updateChildren(document.querySelector(".wrap"), chat.view, fresh);
+    if (revision !== result.revision) updateChildren(document.querySelector(".wrap"), chat.view, fresh);
     chat.view = fresh;
     revision = result.revision;
     for (const data of document.querySelectorAll("figure script[data-wisp-kind]")) {
@@ -145,7 +139,9 @@
       chat.input.disabled = true;
       return;
     }
-    window.scrollBy(0,range.getBoundingClientRect().top-priorY);
+    // Фоновая правка не должна возвращать читателя к прежнему фрагменту.
+    if (dock.open && priorY >= 0 && priorY < innerHeight)
+      window.scrollBy(0,range.getBoundingClientRect().top-priorY);
     highlight(chat,range);
     if (result.entry && parent !== window) parent.postMessage({wiki:"entry",entry:result.entry},location.origin);
   }
@@ -169,7 +165,7 @@
         chat.confirmation = null;
       }
       if (result.view) restore(chat,result);
-      const line = document.createElement("div");
+      const line = ui.createElement("div");
       line.textContent = undo ? "Правка отменена." : command+"\n"+result.text;
       chat.log.append(line);
       chat.log.scrollTop = chat.log.scrollHeight;
@@ -185,29 +181,29 @@
     } finally {
       chat.busy = false;
       chat.undo.disabled = Boolean(chat.confirmation);
-      if (active === chat) { chat.input.focus({preventScroll:true}); position(); }
     }
   }
-  function selected() {
-    const sel = getSelection();
-    if (dragging || !sel.rangeCount || sel.isCollapsed) return;
-    const range = sel.getRangeAt(0).cloneRange();
-    if (!range.toString().trim() || active?.panel.contains(range.commonAncestorContainer)) return;
-    const target = address(range);
-    if (!target) return;
-    if (active && JSON.stringify(active.initial) === JSON.stringify(target)) return;
+  function start({range,target}) {
     close();
-    const panel = document.createElement("section");
+    pending = null;
+    const panel = ui.createElement("section");
     panel.id = "wisp-chat";
-    panel.setAttribute("role","dialog");
     panel.setAttribute("aria-label","Чат по выделению");
-    panel.innerHTML = '<div role="log"></div><output aria-live="polite"></output><form><input aria-label="Вопрос или команда для Codex" placeholder="Спросить или изменить…" autocomplete="off"></form><button id="wisp-undo" hidden>Отменить</button><button id="wisp-retry" hidden>Повторить</button>';
-    document.body.append(panel);
-    const chat = {panel,range,initial:target,input:panel.querySelector("input"),log:panel.querySelector("[role=log]"),
-      output:panel.querySelector("output"),undo:panel.querySelector("#wisp-undo"),retry:panel.querySelector("#wisp-retry")};
+    panel.innerHTML = `
+      <div role="log"></div><output aria-live="polite"></output>
+      <form><input aria-label="Вопрос или команда для Codex" placeholder="Спросить или изменить…" autocomplete="off"></form>
+      <button id="wisp-undo" hidden>Отменить</button>
+      <button id="wisp-retry" hidden>Повторить</button>
+      <button id="wisp-discuss" hidden>Обсудить новое выделение</button>`;
+    content.append(panel);
+    empty.hidden = true;
+    const chat = {panel,range,input:panel.querySelector("input"),log:panel.querySelector("[role=log]"),
+      output:panel.querySelector("output"),undo:panel.querySelector("#wisp-undo"),retry:panel.querySelector("#wisp-retry"),
+      discuss:panel.querySelector("#wisp-discuss")};
     active = chat;
     highlight(chat,range);
     chat.input.focus({preventScroll:true});
+    chat.discuss.onclick = () => { if (pending) start(pending); };
     function openDialog() {
       return post({action:"open",target}).then(result => {
         chat.id = result.dialog;
@@ -225,21 +221,62 @@
     chat.undo.onclick = () => submit(chat,true);
     chat.retry.onclick = () => { if (!chat.id) chat.opened=openDialog(); submit(chat); };
   }
-  document.addEventListener("selectstart",e => {
-    if (active && !active.panel.contains(e.target)) close();
-  });
-  document.addEventListener("pointerdown",e => { dragging = !active?.panel.contains(e.target); });
-  document.addEventListener("pointerup",e => {
-    dragging = false;
-    if (!active?.panel.contains(e.target)) selected();
-  });
-  document.addEventListener("keyup",e => {
-    if (!active?.panel.contains(e.target) && (e.key === "Shift" || (!e.shiftKey && e.key.startsWith("Arrow")))) selected();
-  });
-  document.addEventListener("keydown",e => {
-    if (e.key === "Escape" && active) { e.preventDefault(); close(); getSelection().removeAllRanges(); }
-  });
-  window.addEventListener("scroll",position,{passive:true});
-  window.addEventListener("resize",position);
-  window.addEventListener("pagehide",close);
+  function selected() {
+    const sel = getSelection();
+    if (!sel.rangeCount || sel.isCollapsed) return;
+    const range = sel.getRangeAt(0).cloneRange();
+    if (!range.toString().trim()) return;
+    const target = address(range);
+    if (!target) return;
+    if (active && range.compareBoundaryPoints(Range.START_TO_START,active.range) === 0 &&
+        range.compareBoundaryPoints(Range.END_TO_END,active.range) === 0) {
+      pending = null;
+      active.discuss.hidden = true;
+      return;
+    }
+    const fragment = {range,target};
+    if (dock.open) start(fragment);
+    else {
+      pending = fragment;
+      if (active) active.discuss.hidden = false;
+    }
+  }
+  function reset() {
+    close();
+    pending = null;
+    getSelection().removeAllRanges();
+  }
+  function escape(e) {
+    if (e.key === "Escape" && (active || pending)) {
+      e.preventDefault();
+      reset();
+    }
+  }
+  function attach() {
+    const events = new AbortController();
+    const options = {signal:events.signal};
+    document.addEventListener("pointerup", e => {
+      if (e.button === 0 && e.target.closest?.(".wrap")) selected();
+    },options);
+    document.addEventListener("keyup", e => {
+      if (e.target.closest?.("#agent, .ix-divider, .top")) return;
+      if (e.key === "Shift" || (!e.shiftKey && e.key.startsWith("Arrow"))) selected();
+    },options);
+    document.addEventListener("copy",() => { if (!dock.open) selected(); },options);
+    document.addEventListener("keydown",escape,options);
+    if (host !== window) ui.addEventListener("keydown",escape,options);
+    dock.connect({
+      detach() { events.abort(); reset(); },
+      reveal() {
+        if (!active && pending) start(pending);
+        else if (active) {
+          active.log.scrollTop = active.log.scrollHeight;
+          active.input.focus({preventScroll:true});
+        }
+      }
+    });
+    window.addEventListener("pagehide",() => dock.disconnect(),options);
+  }
+  attach();
+  window.addEventListener("pageshow",e => { if (e.persisted) attach(); });
 })();

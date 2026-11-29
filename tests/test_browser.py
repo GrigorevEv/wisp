@@ -26,6 +26,7 @@ class BrowserTest(WikiCase):
             return dict(action="replace",text="Ответ",diagram=None)
         async def use_chat(base):
             async with self.browser(base+"/"+quote(note.relative_to(self.html).as_posix())) as (_, evaluate):
+                await self.until(evaluate, "document.querySelector('#agent-empty')")
                 await evaluate("""const p=document.querySelector('p.sub'), r=document.createRange();
                     r.selectNodeContents(p); getSelection().addRange(r);
                     p.dispatchEvent(new KeyboardEvent('keyup',{key:'Shift',bubbles:true}));
@@ -34,13 +35,7 @@ class BrowserTest(WikiCase):
                 self.assertTrue(await asyncio.to_thread(started.wait,3))
                 note.write_text(note.read_text().replace('class="sub">Тема<','class="sub">Свежая тема<'))
                 release.set()
-                async def wait(condition):
-                    for _ in range(150):
-                        if await evaluate(condition):
-                            return
-                        await asyncio.sleep(.02)
-                    self.fail(condition)
-                await wait("!document.querySelector('#wisp-retry').hidden")
+                await self.until(evaluate, "!document.querySelector('#wisp-retry').hidden")
                 self.assertIn("Свежая тема",await evaluate("document.querySelector('#wisp-chat output').textContent"))
                 await evaluate("""const originalFetch=window.fetch; let dropped=false;
                     window.fetch=async (url, options) => {
@@ -51,9 +46,9 @@ class BrowserTest(WikiCase):
                       return response;
                     };""")
                 await evaluate("document.querySelector('#wisp-retry').click()")
-                await wait("document.querySelector('#wisp-chat output').textContent.includes('Нет связи')")
+                await self.until(evaluate, "document.querySelector('#wisp-chat output').textContent.includes('Нет связи')")
                 await evaluate("document.querySelector('#wisp-retry').click()")
-                await wait("document.querySelector('p.sub').textContent==='Ответ'")
+                await self.until(evaluate, "document.querySelector('p.sub').textContent==='Ответ'")
         with ServerTest.chat_server(self,delayed) as (base,requests):
             asyncio.run(asyncio.wait_for(use_chat(base),timeout=15))
         self.assertEqual([data["selection"] for path,data in requests if "/generate/" in path],
@@ -71,6 +66,8 @@ class BrowserTest(WikiCase):
             if "/cancel/" in path:
                 stopped.set()
                 return {}
+            if data["command"] == "Вопрос":
+                return dict(action="answer", text="Пояснение", diagram=None)
             if data["command"] == "Жди":
                 started.set()
                 stopped.wait(5)
@@ -86,10 +83,12 @@ class BrowserTest(WikiCase):
                             return
                         await asyncio.sleep(.02)
                     state = await js("""return [d.activeElement.tagName, d.getSelection().toString(),
-                        d.querySelector('#wisp-chat')?.textContent, d.querySelector('p.sub')?.innerHTML,
+                        document.querySelector('#wisp-chat')?.textContent, d.querySelector('p.sub')?.innerHTML,
                         d.defaultView.CSS.highlights.size]""")
                     self.fail(f"{expr}: {state}")
-                await wait("d && d.querySelector('script[src*=wisp-selection]') && d.readyState==='complete'")
+                await wait("d && d.querySelector('script[src*=wisp-selection]') && d.readyState==='complete'"
+                           " && !!document.querySelector('#agent-empty')")
+                self.assertIn("Выделите текст в заметке", await evaluate("document.querySelector('#agent').innerText"))
                 async def select_word(second=True):
                     # Реальные координаты мыши внутри iframe. Для прямого адреса — Shift+стрелки.
                     xy = await js("""const p=d.querySelector('p.sub'), node=p.lastChild;
@@ -107,9 +106,9 @@ class BrowserTest(WikiCase):
                                           windowsVirtualKeyCode=39,modifiers=8,commands=["MoveRightAndModifySelection"])
                             await command("Input.dispatchKeyEvent",type="keyUp",key="ArrowRight",code="ArrowRight",
                                           windowsVirtualKeyCode=39,modifiers=8)
-                            self.assertFalse(await js("return !!d.querySelector('#wisp-chat')"))
+                            self.assertFalse(await js("return !!document.querySelector('#wisp-chat')"))
                         await command("Input.dispatchKeyEvent",type="keyUp",key="Shift",windowsVirtualKeyCode=16)
-                    await wait("d.activeElement.matches('#wisp-chat input')")
+                    await wait("document.activeElement.matches('#wisp-chat input')")
                 async def send(text):
                     await command("Input.insertText",text=text)
                     await command("Input.dispatchKeyEvent",type="keyDown",key="Enter",windowsVirtualKeyCode=13,text="\r")
@@ -118,6 +117,9 @@ class BrowserTest(WikiCase):
                 self.assertTrue(await js("return d.defaultView.CSS.highlights.has('wisp-target')"))
                 top = await js("return d.querySelector('p.sub').getBoundingClientRect().top")
                 self.assertGreater(await js("return d.defaultView.scrollY"),0)
+                await send("Вопрос")
+                await wait("document.querySelector('#wisp-chat [role=log]').textContent.includes('Пояснение')")
+                self.assertEqual(await js("return d.querySelector('p.sub').textContent"), "слово, слово после")
                 count = len(requests)
                 for word in ("Развёрнуто", "Кратко"):
                     await send(word)
@@ -130,9 +132,9 @@ class BrowserTest(WikiCase):
                     await evaluate("document.querySelector('#q').value='Кратко';document.querySelector('#q').dispatchEvent(new Event('input'))")
                     self.assertTrue(await evaluate("!!document.querySelector('#list a[data-file]')"))
                 for word in ("Развёрнуто","слово"):
-                    await js("d.querySelector('#wisp-undo').click()")
+                    await js("document.querySelector('#wisp-undo').click()")
                     await wait(f"d.querySelector('p.sub').textContent==='слово, {word} после'")
-                await js("d.querySelector('#wisp-chat input').focus()")
+                await js("document.querySelector('#wisp-chat input').focus()")
                 started.clear()
                 stopped.clear()
                 await send("Жди")
@@ -140,10 +142,11 @@ class BrowserTest(WikiCase):
                 self.assertTrue(started.is_set())
                 if frame:
                     await select_word(False)
-                    await wait("!d.querySelector('#wisp-chat output').textContent")
+                    await wait("!document.querySelector('#wisp-chat output').textContent")
                 else:
                     await command("Input.dispatchKeyEvent",type="keyDown",key="Escape",windowsVirtualKeyCode=27)
-                    await wait("!d.querySelector('#wisp-chat')")
+                    await wait("!document.querySelector('#wisp-chat')")
+                    self.assertIn("Выделите текст в заметке", await evaluate("document.querySelector('#agent').innerText"))
                 self.assertTrue(await asyncio.to_thread(stopped.wait,3))
                 self.assertNotIn('class="sub">Жди', note.read_text())
         with ServerTest.chat_server(self,reply) as (base,requests):
@@ -159,6 +162,144 @@ class BrowserTest(WikiCase):
                     return [s.toString(),!!document.querySelector('#wisp-chat,script[src*=wisp-selection]')]; })()"""),
                     ["слово, слово после",False])
         asyncio.run(asyncio.wait_for(offline(),timeout=15))
+
+    def test_collapsed_agent_preserves_selection_request_and_undo(self):
+        from tests.test_server import ServerTest
+        import threading
+
+        note = self.create("Строка")
+        other = self.create("Другая")
+        self.cli("index")
+        started, release, stopped = (threading.Event() for _ in range(3))
+        def reply(path, data):
+            if "/cancel/" in path:
+                stopped.set()
+                return {}
+            started.set()
+            release.wait(8)
+            return dict(action="replace", text="Ответ", diagram=None)
+
+        async def exercise(base):
+            path = quote(note.relative_to(self.html).as_posix())
+            async with self.browser(base + "/#p=" + path) as (cmd, ev):
+                await ev("""window.noteDoc = () => document.querySelector('#view').contentDocument;
+                    window.selectText = selector => {
+                      const d=noteDoc(), el=d.querySelector(selector), r=d.createRange(), s=d.getSelection();
+                      d.defaultView.focus(); r.selectNodeContents(el); s.removeAllRanges(); s.addRange(r);
+                      el.dispatchEvent(new KeyboardEvent('keyup',{key:'Shift',bubbles:true}));
+                    };
+                    window.toggleAgent = () => document.querySelector('#agent-toggle').click();
+                    window.ask = () => { const f=document.querySelector('#wisp-chat input');
+                      f.value='Измени'; f.form.requestSubmit(); };""")
+                await ev("toggleAgent(); selectText('p.sub')")
+                self.assertEqual(await ev("noteDoc().getSelection().toString()"), "Строка")
+                self.assertFalse(await ev("!!document.querySelector('#wisp-chat')"))
+                self.assertEqual(await ev("document.activeElement.id"), "view")
+                await ev("toggleAgent()")
+                self.assertTrue(await ev("document.activeElement.matches('#wisp-chat input')"))
+                await ev("ask()")
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                await ev("toggleAgent(); selectText('h1')")
+                self.assertEqual(await ev("noteDoc().getSelection().toString()"), "Строка")
+                self.assertFalse(stopped.is_set())
+                release.set()
+                await self.until(ev, "noteDoc().querySelector('p.sub').textContent === 'Ответ'")
+                self.assertEqual(await ev("document.activeElement.id"), "view")
+                await ev("toggleAgent()")
+                self.assertIn("Ответ", await ev("document.querySelector('#wisp-chat [role=log]').innerText"))
+                self.assertTrue(await ev("document.querySelector('#wisp-discuss').checkVisibility()"))
+                await ev("document.querySelector('#wisp-undo').click()")
+                await self.until(ev, "noteDoc().querySelector('p.sub').textContent === 'Строка'")
+                started.clear()
+                release.clear()
+                await ev("ask()")
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                await ev("document.querySelector('#wisp-discuss').click()")
+                self.assertTrue(await asyncio.to_thread(stopped.wait, 3))
+                self.assertEqual(await ev("document.querySelector('#wisp-chat [role=log]').textContent"), "")
+                self.assertTrue(await ev("document.querySelector('#wisp-undo').hidden"))
+                release.set()
+                await ev("ask()")
+                await self.until(ev, "noteDoc().querySelector('h1').textContent === 'Ответ'")
+                self.assertEqual(await ev("noteDoc().querySelector('p.sub').textContent"), "Строка")
+                before = [p.read_bytes() for p in (note, other)]
+                # Завершение диалога из поля ввода сохраняет предыдущую правку.
+                for finish in ("escape", "open", "collapsed"):
+                    started.clear()
+                    release.clear()
+                    stopped.clear()
+                    await ev("selectText('p.sub'); ask()")
+                    self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                    if finish == "escape":
+                        await cmd("Input.dispatchKeyEvent", type="keyDown", key="Escape", windowsVirtualKeyCode=27)
+                    else:
+                        if finish == "collapsed":
+                            await ev("toggleAgent()")
+                        await ev("document.querySelector('#list a[data-file$=\"/drugaya.html\"]').click()")
+                    self.assertTrue(await asyncio.to_thread(stopped.wait, 3))
+                    release.set()
+                    await self.until(ev, "!document.querySelector('#wisp-chat')")
+                    self.assertEqual([p.read_bytes() for p in (note, other)], before)
+                    if finish != "escape":
+                        await self.until(ev, "noteDoc()?.querySelector('h1')?.textContent === 'Другая'")
+                        if finish == "collapsed":
+                            await ev("toggleAgent()")
+                        await ev("selectText('p.sub')")
+                        self.assertTrue(await ev("document.querySelector('#wisp-chat input') === document.activeElement"))
+                        await ev("document.querySelector('#list a[data-file$=\"/stroka.html\"]').click()")
+                        await self.until(ev, "noteDoc()?.querySelector('h1')?.textContent === 'Ответ'")
+        with ServerTest.chat_server(self, reply) as (base, _):
+            asyncio.run(asyncio.wait_for(exercise(base), timeout=40))
+
+    def test_narrow_panels_keep_reading_position_and_desktop_settings(self):
+        note = self.create("Проба")
+        note.write_text(note.read_text().replace("</head>", "<style>p.sub{margin-top:950px}.wrap{min-height:3000px}</style></head>"))
+        self.create("Обзор")
+        self.cli("index")
+        path = quote(note.relative_to(self.html).as_posix())
+
+        async def exercise(base, frame):
+            address = base + ("/#p=" if frame else "/") + path
+            async with self.browser(address) as (cmd, ev):
+                async def resize(width):
+                    await cmd("Emulation.setDeviceMetricsOverride", width=width, height=700, deviceScaleFactor=1, mobile=False)
+                await resize(390)
+                await cmd("Page.reload")
+                await self.until(ev, "document.querySelector('#agent-toggle')?.ariaExpanded === 'false'")
+                doc = "document.querySelector('#view').contentDocument" if frame else "document"
+                await self.until(ev, f"{doc}?.querySelector('p.sub')")
+                await ev(f"window.d={doc}; d.querySelector('p.sub').scrollIntoView({{block:'center'}})")
+                y = await ev("d.defaultView.scrollY")
+                self.assertGreater(y, 0)
+                await ev("""const p=d.querySelector('p.sub'), r=d.createRange(); r.selectNodeContents(p);
+                    d.getSelection().removeAllRanges(); d.getSelection().addRange(r);
+                    p.dispatchEvent(new KeyboardEvent('keyup',{key:'Shift',bubbles:true}));
+                    document.querySelector('#agent-toggle').click()""")
+                self.assertTrue(await ev("document.activeElement.matches('#wisp-chat input')"))
+                self.assertEqual(await ev("document.querySelector('#agent').offsetWidth"), 390)
+                await ev("document.querySelector('#agent-toggle').click()")
+                self.assertEqual(await ev("d.defaultView.scrollY"), y)
+                await ev("document.querySelector('#toggle').click()")
+                listing = "document" if frame else "document.querySelector('#wisp-note-list').contentDocument"
+                await self.until(ev, f"{listing}?.querySelector('#list a')")
+                self.assertEqual(await ev(f"{listing}.querySelector('#side').offsetWidth"), 390)
+                await ev(f"{listing}.querySelector('#toggle').click()")
+                self.assertEqual(await ev("d.defaultView.scrollY"), y)
+                await resize(1200)
+                await self.until(ev, "document.querySelector('#agent-toggle').ariaExpanded === 'true'")
+                self.assertTrue(await ev("document.querySelector('#wisp-chat input').checkVisibility()"))
+                if frame:
+                    self.assertEqual(await ev("document.querySelector('#toggle').ariaExpanded"), "true")
+                await resize(390)
+                await self.until(ev, "document.querySelector('#agent-toggle').ariaExpanded === 'false'")
+                await ev("document.querySelector('#toggle').click()")
+                await ev(f"{listing}.querySelector('#list a[data-file$=\"/obzor.html\"]').click()")
+                await self.until(ev, f"{doc}?.querySelector('h1')?.textContent === 'Обзор'")
+                await self.until(ev, "document.querySelector('#agent-toggle')?.ariaExpanded === 'false'")
+                self.assertFalse(await ev("!!document.querySelector('#wisp-chat')"))
+        with self.server() as base:
+            for frame in (True, False):
+                asyncio.run(asyncio.wait_for(exercise(base, frame), timeout=30))
 
     def index_dom(self, query, *, profile=None, base=None):
         with tempfile.TemporaryDirectory() as fresh_profile:
@@ -204,6 +345,58 @@ if (divider) {
         self.assertGreater(adjusted, initial)
         self.assertEqual((collapsed, visible_dividers, reopened), (46, 0, adjusted))
         self.assertIn(f'data-widths="{adjusted}"', self.index_dom("", profile=profile))
+
+    def test_agent_and_list_resize_collapse_and_reload(self):
+        note = self.create("Проверка")
+        self.cli("index")
+
+        async def exercise(base):
+            async with self.browser(base + "/#p=" + quote(note.relative_to(self.html).as_posix())) as (cmd, ev):
+                await ev("window.widths = () => ['side','view','agent'].map(id => document.getElementById(id).offsetWidth)")
+                side, reading, agent = await ev("widths()")
+                self.assertEqual(side, 320)
+                self.assertGreaterEqual(min(reading, agent), 240)
+                await ev("document.querySelector('#agent [role=separator]').dispatchEvent("
+                         "new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}))")
+                self.assertEqual(await ev("widths()"), [side, reading-16, agent+16])
+                await ev("document.querySelector('#side [role=separator]').dispatchEvent("
+                         "new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}))")
+                self.assertEqual(await ev("widths()"), [side+16, reading-32, agent+16])
+                x = await ev("document.querySelector('#agent').getBoundingClientRect().left")
+                await cmd("Input.dispatchMouseEvent", type="mousePressed", x=x, y=150, button="left", buttons=1)
+                await cmd("Input.dispatchMouseEvent", type="mouseMoved", x=x-70, y=150, button="left", buttons=1)
+                await cmd("Input.dispatchMouseEvent", type="mouseReleased", x=x-70, y=150, button="left")
+                expected = await ev("widths()")
+                self.assertEqual(expected, [side+16, reading-102, agent+86])
+                await ev("document.querySelector('#agent-toggle').click()")
+                self.assertEqual(await ev("widths()[0]"), expected[0])
+                self.assertGreater(await ev("widths()[1]"), expected[1])
+                await ev("document.querySelector('#toggle').click()")
+                self.assertEqual(await ev("document.querySelector('#agent-toggle').ariaExpanded"), "false")
+                await cmd("Page.reload")
+                await self.until(ev, "document.querySelector('#toggle')?.ariaExpanded === 'false'"
+                                     " && document.querySelector('#agent-toggle')?.ariaExpanded === 'false'")
+                await ev("document.querySelector('#toggle').click(); document.querySelector('#agent-toggle').click()")
+                self.assertEqual(await ev("['side','view','agent'].map(id=>document.getElementById(id).offsetWidth)"), expected)
+                for width in (800, 1200):
+                    await cmd("Emulation.setDeviceMetricsOverride", width=width, height=800, deviceScaleFactor=1, mobile=False)
+                    await self.until(ev, f"document.querySelector('#view').offsetWidth === {320 if width == 800 else expected[1]}")
+                self.assertEqual(await ev("['side','view','agent'].map(id=>document.getElementById(id).offsetWidth)"), expected)
+                await ev("localStorage.setItem('wiki-side-width','410');localStorage.setItem('wiki-side','collapsed')")
+                await cmd("Page.reload")
+                await self.until(ev, "document.querySelector('#toggle')?.ariaExpanded === 'false'"
+                                     " && document.querySelector('#agent-toggle')?.ariaExpanded === 'true'")
+                await ev("document.querySelector('#toggle').click()")
+                self.assertEqual(await ev("document.querySelector('#side').offsetWidth"), 410)
+        with self.server() as base:
+            asyncio.run(asyncio.wait_for(exercise(base), timeout=30))
+
+    async def until(self, evaluate, condition):
+        for _ in range(150):
+            if await evaluate(f"Boolean({condition})"):
+                return
+            await asyncio.sleep(.02)
+        self.fail(condition)
 
     @asynccontextmanager
     async def browser(self, address):

@@ -281,6 +281,20 @@ class ServerTest(WikiCase):
                     self.assertEqual(self.request(base, "PATCH", page, folder=dest)[0], expected)
         self.assertEqual([p.read_bytes() for p in (page, self.index, occupied)], before)
 
+    def test_serves_agent_for_existing_tab_index(self):
+        self.create("Проверка")
+        self.cli("index")
+        original = self.index.read_text()
+        # Прежний индекс уже содержал меню заметок и сортировку вкладки.
+        old = wiki.block(original, "script", "wiki-sidebar")
+        previous = original.replace(old[0], '<script id="wiki-sidebar">/* прежний разделитель */</script>')
+        self.index.write_text(previous)
+        with self.server() as base, urlopen(base + "/") as response:
+            self.assertIn("agent-toggle", response.read().decode())
+        self.assertEqual(self.index.read_text(), previous)
+        self.cli("sync")
+        self.assertEqual(self.index.read_text(), original)
+
     def test_serves_index_and_notes_with_query_strings(self):
         page = self.html / "папка" / self.create("Заметка", "--folder", "папка").name
         self.cli("index")
