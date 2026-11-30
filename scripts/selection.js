@@ -168,6 +168,13 @@
       range.selectNodeContents(chat.widget);
     } else if (result.figure && document.getElementById(result.figure)) {
       range.selectNode(document.getElementById(result.figure).closest("figure"));
+    } else if (result.fragment) {
+      const walker = document.createTreeWalker(document.querySelector(".wrap"),NodeFilter.SHOW_COMMENT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (node.data === "wisp-fragment-start") range.setStartAfter(node);
+        if (node.data === "wisp-fragment-end") { range.setEndBefore(node); break; }
+      }
     } else if (result.target) {
       const nodes = new Map();
       const walker = document.createTreeWalker(document.querySelector(".wrap"),NodeFilter.SHOW_TEXT);

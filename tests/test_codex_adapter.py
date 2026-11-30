@@ -24,10 +24,11 @@ class AdapterTest(unittest.TestCase):
         return adapter.generate(self.data, self.cancel, skill=self.root,
                                 cli=[sys.executable, str(self.program)])
 
-    def test_fresh_context_and_four_results(self):
-        for action in ("answer", "replace", "append_diagram", "replace_diagram"):
-            diagram = {"kind":"flow", "nodes":["А", "Б"], "edges":[{"start":0,"end":1,"label":"шаг"}]}
-            reply = dict(action=action, text="Готово", diagram=diagram if "diagram" in action else None)
+    def test_fresh_context_and_optional_edit(self):
+        diagram = {"kind":"flow", "nodes":["А", "Б"], "edges":[{"start":0,"end":1,"label":"шаг"}]}
+        for edit in (None, dict(html="<ul><li>Готово</li></ul>", after_block=False),
+                     dict(diagram=diagram, caption="Шаг", after_block=True)):
+            reply = dict(message="Готово", edit=edit)
             self.program.write_text("import json,sys,pathlib\n"
                 f"pathlib.Path({str(self.root / 'input')!r}).write_text(sys.stdin.read())\n"
                 f"pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text({json.dumps(reply)!r})")
@@ -41,12 +42,12 @@ class AdapterTest(unittest.TestCase):
 
     def test_empty_replacement_deletes_selection(self):
         self.data["command"] = "убери этот интерактив"
-        reply = dict(action="replace", text="", diagram=None)
+        reply = dict(message="Выделенный текст удалён.", edit=dict(html="", after_block=False))
         self.program.write_text("import pathlib,sys\n"
             f"pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text({json.dumps(reply)!r})")
         self.assertEqual(self.run_cli(), reply)
-        for invalid in (dict(reply, action="answer"), dict(reply, text="  "), dict(reply, text=None),
-                        dict(reply, action="append_diagram")):
+        for invalid in (dict(message="", edit=None), dict(reply, edit=dict(html="  ", after_block=False)),
+                        dict(reply, edit=dict(html="", after_block=True)), dict(reply, edit={})):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "формат"):
                 adapter.validate(invalid)
 

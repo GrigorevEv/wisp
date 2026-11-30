@@ -108,15 +108,21 @@ class Chats:
 
     def state(self, dialog, doc, entry=None):
         self.remember(dialog.page, doc)
-        state = {"view": doc.marked(*doc.scope("")), "revision": doc.revision,
-                 "canUndo": bool(dialog.undo), "quote": "", "target": None}
+        state = {"revision": doc.revision, "canUndo": bool(dialog.undo), "quote": "", "target": None}
+        fragment = None
         if dialog.target:
             a, b = dialog.target.locate(doc)
             state.update(quote=dialog.target.quote, target=doc.address(a, b))
             if a in doc.widgets and doc.widgets[a].end == b:
                 state["widget"] = a
-            if dialog.target.raw.startswith("<figure "):
-                state["figure"] = doc.block_at(a).opening.split('data-wisp-figure="')[-1].split('"')[0]
+            elif state["target"] is None:
+                figure = doc.block_at(a)
+                if figure.tag == "figure" and 'data-wisp-figure="' in figure.opening:
+                    state["figure"] = figure.opening.split('data-wisp-figure="', 1)[1].split('"', 1)[0]
+                else:
+                    state["fragment"] = True
+                    fragment = a, b
+        state["view"] = doc.marked(*doc.scope(""), fragment=fragment)
         if entry:
             state["entry"] = entry
         return state
@@ -197,18 +203,19 @@ class Chats:
             dialog.target = doc.span(a, b, dialog.target.quote)
             rid = uuid.uuid4().hex
             dialog.request = rid
-            context = {"command": command, "selection": dialog.target.quote, "history": list(dialog.history),
+            context = {"command": command, "selection": dialog.target.quote, "selection_html": doc.source[a:b],
+                       "history": list(dialog.history),
                        "html": doc.source}
         try:
-            result = selection.validate(self.adapter("generate", rid, context))
+            result = selection.reply(self.adapter("generate", rid, context))
             with dialog.lock:
                 if dialog.closed or dialog.request != rid:
                     raise ChatError(409, "Запрос отменён.")
                 dialog.touched = time.monotonic()
-                if result["action"] == "answer":
+                if result["edit"] is None:
                     dialog.history.append({"command": command, "result": result})
                     dialog.request = ""
-                    return {"text": result["text"], "canUndo": bool(dialog.undo)}
+                    return {"text": result["message"], "canUndo": bool(dialog.undo)}
                 dialog.pending = (command, result, doc)
                 return {"request": rid}
         except Exception:
@@ -225,7 +232,7 @@ class Chats:
             try:
                 for guard in guards:
                     guard.locate(doc)
-                if result["action"] == "append_diagram":
+                if result["edit"]["after_block"]:
                     # Помимо фразы проверяем конец абзаца и прежнее место вставки.
                     _, old_end = previous.locate(initial)
                     _, new_end = previous.locate(doc)
@@ -244,16 +251,16 @@ class Chats:
         doc, entry = self.save(dialog.page, transform)
         dialog.undo.append((change, previous, guards))
         dialog.target = change.target
-        if result["action"] == "append_diagram":
+        if result["edit"]["after_block"]:
             dialog.guards.append(change.inverse)
         dialog.history.append({"command": command, "result": result})
         dialog.request = ""
         dialog.pending = None
         response = self.state(dialog, doc, entry)
         a, b = previous.locate(initial)
-        if a in initial.widgets and initial.widgets[a].end == b and result["action"] != "append_diagram":
+        if a in initial.widgets and initial.widgets[a].end == b and not result["edit"]["after_block"]:
             response["replacedWidget"] = True
-        response["text"] = result["text"] or ("Виджет удалён." if response.get("replacedWidget") else "Выделенный текст удалён.")
+        response["text"] = result["message"]
         dialog.confirmed[rid] = response
         return response
 
@@ -269,7 +276,8 @@ class Chats:
                 restored = doc.source[:a] + change.original + doc.source[b:]
                 restored_doc = selection.Document(restored)
                 if change.original:
-                    start, end = a, a+len(change.original)
+                    start = a + change.selection_offset
+                    end = start + len(previous.raw)
                 else:
                     start, end = previous.locate(doc)
                     if a < end or a != selection.after_block(restored_doc,end):

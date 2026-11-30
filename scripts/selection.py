@@ -9,8 +9,10 @@ from html.parser import HTMLParser
 from typing import Optional
 
 if __package__:
+    from .selection_markup import Fragment
     from .codex_adapter import validate
 else:
+    from selection_markup import Fragment
     from codex_adapter import validate
 
 
@@ -208,13 +210,16 @@ class Document(HTMLParser):
         return "".join(visible(self.source[max(start,r.start):min(end,r.end)]) for r in self.runs.values()
                        if r.end > start and r.start < end)
 
-    def marked(self, start, end):
+    def marked(self, start, end, fragment=None):
         parts = []
         cursor = start
         marks = [(r.start, f"<!--wisp-text:{r.start}-->") for r in self.runs.values() if start <= r.start < end]
         for el in self.widgets.values():
             if el.end and start <= el.start < end:
                 marks.append((el.start + len(el.opening) - 1, f' data-wisp-widget="{el.start}"'))
+        if fragment:
+            a, b = fragment
+            marks.extend(((a, "<!--wisp-fragment-start-->"), (b, "<!--wisp-fragment-end-->")))
         for pos, marker in sorted(marks):
             parts.extend((self.source[cursor:pos], marker))
             cursor = pos
@@ -276,8 +281,26 @@ class Document(HTMLParser):
         return self.span(start, end, quote)
 
 
-def diagram_html(source, result):
-    diagram = result["diagram"]
+def reply(data):
+    # Прежний контейнер Codex может завершать запрос во время обновления Compose.
+    if isinstance(data, dict) and set(data) == {"action", "text", "diagram"}:
+        action, text, diagram = data["action"], data["text"], data["diagram"]
+        if not isinstance(text, str):
+            raise ValueError("Неверный формат ответа Codex.")
+        if action == "answer" and diagram is None:
+            data = dict(message=text, edit=None)
+        elif action == "replace" and diagram is None:
+            data = dict(message=text or "Выделенный текст удалён.", edit=dict(html=html.escape(text), after_block=False))
+        elif action in ("replace_diagram", "append_diagram"):
+            data = dict(message=text, edit=dict(caption=text, diagram=diagram, after_block=action == "append_diagram"))
+    result = validate(data)
+    patch = result["edit"]
+    if patch and "html" in patch:
+        Fragment(patch["html"])
+    return result
+
+
+def diagram_html(source, diagram, caption):
     ident = "svg-chat-" + uuid.uuid4().hex
     while ident in source:
         ident = "svg-chat-" + uuid.uuid4().hex
@@ -293,7 +316,7 @@ def diagram_html(source, result):
         data = {"parts": [{"id": "n%d" % i, "t": name} for i, name in enumerate(names)],
                 "msgs": edges, "legend": False}
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
-    label = html.escape(result["text"])
+    label = html.escape(caption)
     figure = (f'<figure data-wisp-figure="{ident}"><figcaption>{label}</figcaption>'
               f'<div class="svg-scroll"><svg class="dia" id="{ident}" role="img" aria-label="{label}"></svg></div>'
               f'<script type="application/json" data-wisp-kind="{kind}" id="{ident}-data">{payload}</script>'
@@ -310,6 +333,7 @@ class Edit:
     inverse: Span
     original: str
     diagram_id: str
+    selection_offset: int = 0
 
     def undo(self, doc):
         a, b = self.inverse.locate(doc)
@@ -324,46 +348,56 @@ def after_block(doc, end):
 
 
 def edit(doc, target, result):
-    validate(result)
-    action = result["action"]
-    if action == "answer":
+    patch = reply(result)["edit"]
+    if patch is None:
         raise ValueError("Ответ на вопрос не меняет заметку.")
     start, end = target.locate(doc)
-    left = [e for e in doc.enclosing(start, start) if e.start < start < e.end]
-    right = [e for e in doc.enclosing(end, end) if e.start < end < e.end]
+    selected_start = start
     ident = ""
-    if action == "replace":
-        value = html.escape(result["text"], quote=False)
+    if "html" in patch:
+        fragment = Fragment(patch["html"])
+        value, block = fragment.html, fragment.block
     else:
-        ident, value = diagram_html(doc.source, result)
-    if action == "append_diagram":
+        ident, value = diagram_html(doc.source, patch["diagram"], patch["caption"])
+        block = True
+    if patch["after_block"]:
         start = end = after_block(doc, end)
         prefix = suffix = ""
     else:
+        if block:
+            # Целый абзац заменяем вместе с обёрткой, чтобы вокруг таблицы не осталось пустых абзацев.
+            paragraph = next((e for e in reversed(doc.enclosing(start,end)) if e.tag == "p"), None)
+            if paragraph:
+                closing = doc.source.rfind("</", paragraph.start, paragraph.end)
+                if not (doc.source[paragraph.start+len(paragraph.opening):start].strip()
+                        or doc.source[end:closing].strip()):
+                    start, end = paragraph.start, paragraph.end
+        left = [e for e in doc.enclosing(start, start) if e.start < start < e.end]
+        right = [e for e in doc.enclosing(end, end) if e.start < end < e.end]
         common = 0
         for first, last in zip(left, right):
             if first is not last:
                 break
             common += 1
-        if action == "replace_diagram":
-            # Схема разрывает абзац и строчные обёртки. Ячейка или пункт списка владеют схемой.
+        if block:
+            # Блочная разметка разрывает абзац и строчные обёртки. Ячейка или пункт списка владеют схемой.
             containers = {"div", "section", "li", "td", "th", "blockquote"}
             common = next((i+1 for i in range(common-1, -1, -1) if left[i].tag in containers), 0)
         prefix = "".join(f"</{e.tag}>" for e in reversed(left[common:]))
         suffix = "".join(re.sub(r"""\s+id\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", "", e.opening,
                                 flags=re.I) if e in left else e.opening for e in right[common:])
-        if action == "replace":
+        if not block:
             # Текст находится в первом затронутом блоке, затем восстанавливается разметка справа.
             suffix = prefix + suffix
             prefix = ""
     replacement = prefix + value + suffix
     revised = Document(doc.source[:start] + replacement + doc.source[end:])
     inverse = revised.span(start, start+len(replacement))
-    if action == "append_diagram":
+    if patch["after_block"]:
         a, b = target.locate(doc)
         active = revised.span(a, b, target.quote)
     elif value:
-        active = revised.span(start+len(prefix), start+len(prefix)+len(value), result["text"])
+        active = revised.span(start+len(prefix), start+len(prefix)+len(value), patch.get("caption"))
     else:
         active = None
-    return Edit(revised.source, active, inverse, doc.source[start:end], ident)
+    return Edit(revised.source, active, inverse, doc.source[start:end], ident, max(0,selected_start-start))
