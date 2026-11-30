@@ -113,6 +113,8 @@ class Chats:
         if dialog.target:
             a, b = dialog.target.locate(doc)
             state.update(quote=dialog.target.quote, target=doc.address(a, b))
+            if a in doc.widgets and doc.widgets[a].end == b:
+                state["widget"] = a
             if dialog.target.raw.startswith("<figure "):
                 state["figure"] = doc.block_at(a).opening.split('data-wisp-figure="')[-1].split('"')[0]
         if entry:
@@ -248,7 +250,10 @@ class Chats:
         dialog.request = ""
         dialog.pending = None
         response = self.state(dialog, doc, entry)
-        response["text"] = result["text"] or "Выделенный текст удалён."
+        a, b = previous.locate(initial)
+        if a in initial.widgets and initial.widgets[a].end == b and result["action"] != "append_diagram":
+            response["replacedWidget"] = True
+        response["text"] = result["text"] or ("Виджет удалён." if response.get("replacedWidget") else "Выделенный текст удалён.")
         dialog.confirmed[rid] = response
         return response
 

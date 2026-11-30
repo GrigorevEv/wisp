@@ -54,6 +54,43 @@ class BrowserTest(WikiCase):
         self.assertEqual([data["selection"] for path,data in requests if "/generate/" in path],
                          ["Тема","Свежая тема"])
 
+    def test_remove_selected_controls_and_undo_working_widget(self):
+        from tests.test_server import ServerTest
+        note = self.create("Виджеты")
+        widget = ('<section><h4></h4><label>Вход: <input value="hello linux"></label>'
+                  '<button>Обработать</button><p>Выход: <output>—</output></p></section>')
+        note.write_text(note.read_text().replace('</h1>', '</h1>' + widget + widget.replace("hello linux","world")))
+        self.cli("index")
+        async def exercise(base):
+            async with self.browser(base + "/" + quote(note.relative_to(self.html).as_posix())) as (_, ev):
+                await self.until(ev, "document.querySelector('#agent-empty')")
+                await ev("""const [w,neighbor]=Array.from(document.querySelectorAll('label'), l=>l.parentElement);
+                    const click=el=>el.querySelector('button').click();
+                    for (const el of [w,neighbor]) el.querySelector('button').onclick=() => {
+                      el.querySelector('output').textContent=el.querySelector('input').value.toUpperCase();
+                    };
+                    click(w);
+                    const range=document.createRange(), label=w.querySelector('label'), output=w.querySelector('output');
+                    range.setStart(label.firstChild,0); range.setEnd(output.firstChild,output.firstChild.length);
+                    getSelection().addRange(range);
+                    label.dispatchEvent(new KeyboardEvent('keyup',{key:'Shift',bubbles:true}));
+                    const f=document.querySelector('#wisp-chat input'); f.value='Убери этот интерактив';
+                    f.form.requestSubmit()""")
+                await self.until(ev, "!document.querySelector('#wisp-undo').hidden")
+                self.assertFalse(await ev("w.isConnected"))
+                self.assertEqual(await ev("document.querySelectorAll('.wrap input').length"), 1)
+                self.assertNotIn(widget, note.read_text())
+                self.assertTrue(await ev("neighbor.isConnected"))
+                await ev("document.querySelector('#wisp-undo').click()")
+                await self.until(ev, "!f.disabled && document.querySelector('#wisp-undo').hidden")
+                self.assertIn(widget, note.read_text())
+                self.assertTrue(await ev("w.isConnected && neighbor.isConnected"))
+                await ev("w.querySelector('input').value='again'; click(w); click(neighbor)")
+                self.assertEqual(await ev("[w,neighbor].map(el=>el.querySelector('output').textContent)"), ["AGAIN","WORLD"])
+        with ServerTest.chat_server(self, lambda *_: dict(action="replace", text="", diagram=None)) as (base, requests):
+            asyncio.run(asyncio.wait_for(exercise(base), timeout=20))
+        self.assertEqual(requests[0][1]["selection"], widget)
+
     def test_delete_selection_and_undo_in_agent_panel(self):
         from tests.test_server import ServerTest
 

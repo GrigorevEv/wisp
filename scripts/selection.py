@@ -54,6 +54,7 @@ class Element:
     opening: str
     ident: str
     wrap: bool
+    widget_group: bool = False
     end: int = 0
 
 
@@ -135,6 +136,7 @@ class Document(HTMLParser):
         self.stack = []
         self.elements = []
         self.runs = {}
+        self.widgets = {}
         self.last = None
         self.feed(source)
         self.close()
@@ -144,11 +146,22 @@ class Document(HTMLParser):
         return self.lines[row-1] + column
 
     def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in ("input", "button", "select", "textarea") and attrs.get("type") != "hidden":
+            containers = []
+            for parent in reversed(self.stack):
+                if parent.wrap:
+                    group = next((e for e in containers if e.widget_group), next(iter(containers), None))
+                    if group:
+                        self.widgets[group.start] = group
+                    break
+                if parent.widget_group or parent.tag in ("section", "div"):
+                    containers.append(parent)
         if tag in VOID:
             return
-        attrs = dict(attrs)
         el = Element(tag, self.pos(), self.get_starttag_text(), attrs.get("id", ""),
-                     tag == "div" and "wrap" in (attrs.get("class") or "").split())
+                     tag == "div" and "wrap" in (attrs.get("class") or "").split(),
+                     tag in ("form", "fieldset") or "wg" in (attrs.get("class") or "").split())
         self.stack.append(el)
         self.elements.append(el)
 
@@ -198,10 +211,13 @@ class Document(HTMLParser):
     def marked(self, start, end):
         parts = []
         cursor = start
-        for run in self.runs.values():
-            if start <= run.start < end:
-                parts.extend((self.source[cursor:run.start], f"<!--wisp-text:{run.start}-->"))
-                cursor = run.start
+        marks = [(r.start, f"<!--wisp-text:{r.start}-->") for r in self.runs.values() if start <= r.start < end]
+        for el in self.widgets.values():
+            if el.end and start <= el.start < end:
+                marks.append((el.start + len(el.opening) - 1, f' data-wisp-widget="{el.start}"'))
+        for pos, marker in sorted(marks):
+            parts.extend((self.source[cursor:pos], marker))
+            cursor = pos
         return "".join(parts) + self.source[cursor:end]
 
     def address(self, start, end):
@@ -239,6 +255,12 @@ class Document(HTMLParser):
     def select(self, data):
         if not isinstance(data, dict) or self.revision != data.get("revision"):
             raise Conflict()
+        if "widget" in data:
+            pos = data["widget"]
+            widget = self.widgets.get(pos) if type(pos) is int else None
+            if not widget or not widget.end:
+                raise ValueError("Виджет не найден в исходнике.")
+            return self.span(pos, widget.end, self.source[pos:widget.end])
         points = []
         for name in ("start", "end"):
             addr = data.get(name)
