@@ -91,6 +91,38 @@ class BrowserTest(WikiCase):
             asyncio.run(asyncio.wait_for(exercise(base), timeout=20))
         self.assertEqual(requests[0][1]["selection"], widget)
 
+    def test_agent_formats_table_then_refines_and_undoes(self):
+        from tests.test_server import ServerTest
+        note = self.create("Сравнение")
+        note.write_text(note.read_text().replace('class="sub">Сравнение<', 'class="sub">До. Одна память. После.<'))
+        self.cli("index")
+        table = '<div class="tbl"><table class="tr"><thead><tr><th scope="col">Память</th></tr></thead><tbody><tr><td>Общая</td></tr></tbody></table></div>'
+        def reply(path, data):
+            markup = table if data["command"] == "Оформи в виде таблицы" else '<ul><li>Общая</li></ul>'
+            return dict(message="Готово.", edit=dict(html=markup, after_block=False))
+        async def exercise(base):
+            async with self.browser(base + "/" + quote(note.relative_to(self.html).as_posix())) as (_, ev):
+                await self.until(ev, "document.querySelector('#agent-empty')")
+                await ev("""const d=document, p=d.querySelector('p.sub'), r=d.createRange(), n=p.lastChild;
+                    r.setStart(n,4); r.setEnd(n,15); getSelection().addRange(r);
+                    p.dispatchEvent(new KeyboardEvent('keyup',{key:'Shift',bubbles:true}));
+                    const f=d.querySelector('#wisp-chat input'), ask=s=>{f.value=s; f.form.requestSubmit()};
+                    ask('Оформи в виде таблицы')""")
+                await self.until(ev, "document.querySelector('.wrap table.tr td')?.textContent === 'Общая'")
+                self.assertIn(table, note.read_text())
+                self.assertNotIn("<table", await ev("d.querySelector('#wisp-chat [role=log]').textContent"))
+                self.assertTrue(await ev("CSS.highlights.has('wisp-target') && !f.disabled"))
+                await ev("ask('Теперь списком')")
+                await self.until(ev, "Array.from(document.querySelectorAll('.wrap li')).some(el=>el.textContent==='Общая')")
+                await ev("d.querySelector('#wisp-undo').click()")
+                await self.until(ev, "document.querySelector('.wrap table.tr')")
+                await ev("d.querySelector('#wisp-undo').click()")
+                await self.until(ev, "d.querySelector('p.sub').textContent === 'До. Одна память. После.'")
+        with ServerTest.chat_server(self, reply) as (base, requests):
+            asyncio.run(asyncio.wait_for(exercise(base), timeout=20))
+        self.assertEqual(requests[0][1]["selection"], "Одна память")
+        self.assertEqual(requests[1][1]["selection_html"], table)
+
     def test_delete_selection_and_undo_in_agent_panel(self):
         from tests.test_server import ServerTest
 

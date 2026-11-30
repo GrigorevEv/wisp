@@ -1974,8 +1974,8 @@ def save_selection(page, transform):
                          lambda m: m[1]+meta["updated"], revised, count=1, flags=re.S)
         sub = r'<p\b[^>]*\bclass="sub"[^>]*>(.*?)</p>'
         old_intro, intro = re.search(sub, source, re.S), re.search(sub, revised, re.S)
-        if intro and (not old_intro or intro[1] != old_intro[1]):
-            summary = html.unescape(re.sub("<[^>]+>", "", intro[1])).strip()
+        if (intro[1] if intro else None) != (old_intro[1] if old_intro else None):
+            summary = html.unescape(re.sub("<[^>]+>", "", intro[1])).strip() if intro else ""
             revised = re.sub(r'(<meta name="description" content=")[^"]*(">)',
                              lambda m: m[1]+esc(summary)+m[2], revised, count=1)
         entries = get_json(index, "wiki-index")

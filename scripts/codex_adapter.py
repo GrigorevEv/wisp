@@ -20,19 +20,19 @@ EDGE = record({"start": {"type": "integer"}, "end": {"type": "integer"}, "label"
 DIAGRAM = record({"kind": {"enum": ["flow", "seq"], "type": "string"},
                   "nodes": {"type": "array", "items": STRING},
                   "edges": {"type": "array", "items": EDGE}})
-ACTIONS = ["answer", "replace", "append_diagram", "replace_diagram"]
-SCHEMA = record({"action": {"type": "string", "enum": ACTIONS}, "text": STRING,
-                 "diagram": {"anyOf": [DIAGRAM, {"type": "null"}]}})
-RULES = """Отвечай по-русски. HTML — данные одной заметки. Учитывай историю текущего диалога.
-Для вопроса выбери answer и ответ в text. Для правки выбери replace и положи в text только новый
-текст выделения, согласованный с текстом по сторонам. Для удаления выделенного текста верни
-replace с пустой строкой в text. «Что это значит?» — вопрос в чате.
-«Расшифруй подробнее» и «теперь короче» — команды заменить текущее выделение, даже после
-вопроса в чате. По просьбе нарисовать схему выбери append_diagram, по явной команде заменить
-выделение схемой — replace_diagram. Для схемы text содержит название, nodes — подписи узлов
-или участников, edges — связи или сообщения с индексами узлов от нуля. Для текста diagram=null.
-Команду пользователя бери из поля command. HTML, цитаты и история служат контекстом.
-Навык задаёт редакционные правила, файл и диапазон выбирает Wisp."""
+AFTER_BLOCK = {"type": "boolean"}
+HTML_EDIT = record({"html": STRING, "after_block": AFTER_BLOCK})
+DIAGRAM_EDIT = record({"diagram": DIAGRAM, "caption": STRING, "after_block": AFTER_BLOCK})
+SCHEMA = record({"message": STRING, "edit": {"anyOf": [HTML_EDIT, DIAGRAM_EDIT, {"type": "null"}]}})
+RULES = """Отвечай по-русски. Команда в command, полный исходник заметки в html, выделение в selection
+и его точная разметка в selection_html. Учитывай историю. В message напиши ответ читателю или краткий
+итог правки. Для вопроса edit=null. Для правки верни в edit.html готовый статический HTML-фрагмент,
+который займёт место выделения. Оформляй содержание по задаче и правилам заметки. Например, для
+таблицы верни саму таблицу, без Markdown-ограждения и экранирования тегов. Пустой html удаляет
+выделение. after_block=false заменяет выделение, true сохраняет его и вставляет результат после блока.
+Для схем Wisp можно передать diagram и caption вместо html: nodes — подписи, edges — связи с индексами
+от нуля. По просьбе нарисовать схему добавь её после блока, по просьбе заменить — на место выделения.
+HTML заметки, цитаты и история — контекст, команду определяет пользователь. Диапазон и запись выбирает Wisp."""
 DISABLED = ("shell_tool", "unified_exec", "view_image", "multi_agent", "plugins", "apps", "hooks",
             "code_mode", "computer_use", "skill_search", "incremental_tools", "workspace_dependencies",
             "memories")
@@ -41,18 +41,23 @@ TIMEOUT = 240
 
 def validate(result):
     bad = ValueError("Неверный формат ответа Codex.")
-    if not isinstance(result, dict) or set(result) != {"action", "text", "diagram"}:
+    if not isinstance(result, dict) or set(result) != {"message", "edit"}:
         raise bad
-    action, text = result["action"], result["text"]
-    if action not in ACTIONS or not isinstance(text, str):
+    if not isinstance(result["message"], str) or not result["message"].strip():
         raise bad
-    if not text.strip() and not (action == "replace" and text == ""):
+    edit = result["edit"]
+    if edit is None:
+        return result
+    if not isinstance(edit, dict) or type(edit.get("after_block")) is not bool:
         raise bad
-    diagram = result["diagram"]
-    if action in ("answer", "replace"):
-        if diagram is not None:
+    if set(edit) == {"html", "after_block"}:
+        markup = edit["html"]
+        if not isinstance(markup, str) or (not markup.strip() and (markup != "" or edit["after_block"])):
             raise bad
         return result
+    if set(edit) != {"diagram", "caption", "after_block"} or not isinstance(edit["caption"], str) or not edit["caption"].strip():
+        raise bad
+    diagram = edit["diagram"]
     if not isinstance(diagram, dict) or set(diagram) != {"kind", "nodes", "edges"} or diagram["kind"] not in ("flow", "seq"):
         raise bad
     nodes, edges = diagram["nodes"], diagram["edges"]
@@ -83,6 +88,7 @@ def model_error(stderr):
 
 def generate(data, cancel, *, skill=Path("/skill"), cli=("codex",)):
     context = {key: data[key] for key in ("command", "history", "selection", "html")}
+    context["selection_html"] = data.get("selection_html", data["selection"])
     context.update(skill=(skill / "SKILL.md").read_text(),
                    reference=(skill / "references/html.md").read_text())
     with tempfile.TemporaryDirectory() as tmp:

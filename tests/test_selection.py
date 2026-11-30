@@ -74,6 +74,22 @@ class SelectionTest(unittest.TestCase):
         with self.assertRaises(selection.Conflict):
             change.undo(selection.Document(occupied))
 
+    def test_html_edit_checks_fragment_before_writing(self):
+        doc = selection.Document(SOURCE)
+        target = self.select(SOURCE, "слово,", 7, "слово,", 12, "слово")
+        for markup in ("<table><tr></table>", "<b>Конец", '<form action="/"><input></form>'):
+            with self.subTest(markup=markup), self.assertRaises(ValueError):
+                selection.edit(doc, target, dict(message="Готово", edit=dict(html=markup, after_block=False)))
+        markup = '<ul><li><code>А &lt; Б</code></li></ul>'
+        change = selection.edit(doc, target, dict(message="Пример", edit=dict(html=markup, after_block=True)))
+        self.assertIn("</p>"+markup, change.source)
+        self.assertEqual(change.target.quote, "слово")
+        self.assertEqual(change.undo(selection.Document(change.source)), SOURCE)
+        full = self.select(SOURCE, "новый абзац", 0, "новый абзац", 11, "новый абзац")
+        change = selection.edit(doc, full, dict(message="Список", edit=dict(html=markup, after_block=False)))
+        self.assertEqual(change.source, SOURCE.replace("<p>новый абзац</p>", markup))
+        self.assertEqual(change.undo(selection.Document(change.source)), SOURCE)
+
     def test_text_diagrams_and_exact_inverse(self):
         source = SOURCE + wiki.block(wiki.TEMPLATE.read_text(), "script", "wiki-engine")[0]
         target = self.select(source, "слово,", 7, "слово,", 12, "слово")
